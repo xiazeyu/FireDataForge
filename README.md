@@ -11,6 +11,7 @@ Data Science (IRI)*, pp. 528–531.
 [doi:10.1109/IRI69576.2026.00103](https://doi.org/10.1109/IRI69576.2026.00103)
 (IEEE Xplore). Open-access version (Green OA):
 [arXiv:2606.21198](https://arxiv.org/abs/2606.21198).
+Talk (IRI 2026, TIB AV-Portal): [doi:10.5446/74076](https://doi.org/10.5446/74076).
 If you use FireDataForge, please cite it — see [Citation](#citation).
 
 ## Data Sources
