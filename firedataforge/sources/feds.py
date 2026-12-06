@@ -3,15 +3,17 @@ and perimeter interpolation."""
 
 import glob
 import logging
+import math
 import os
 from bisect import bisect_left
 from dataclasses import replace
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Optional, Sequence
 
 import geopandas as gpd
 import numpy as np
 import pandas as pd
+import pyogrio
 from rasterio import features
 from rasterio.transform import from_origin
 from scipy.ndimage import distance_transform_edt
@@ -126,14 +128,76 @@ def geometries_are_equal(geom1, geom2, threshold: float = 1e-4) -> bool:
         return False
 
 
-def read_perimeter_gdf(gpkg_path: str) -> gpd.GeoDataFrame:
-    """Read a GeoPackage's ``perimeter`` layer.
+# --- FEDS time labels -> UTC ---------------------------------------------------
+# FEDS (fireatlas) stamps each half-day step ``t`` with the UTC date of its VIIRS
+# detections and a nominal hour: 00:00 for the night overpass (~01:30 local solar
+# time) and 12:00 for the day overpass (~13:30 local solar time). The hour is a
+# label, not a clock time: read as UTC it is ~9.5 h early in California. Every
+# FEDS time FireDataForge reads (perimeter, fireline, firepix) is converted to
+# the UTC time of that overpass at the fire's longitude, rounded to the hour so
+# it lands on the hourly HRRR clock. Checked against FIRMS acquisition times
+# (UTC): Palisades 2025 detections that FEDS put in the 12:00 steps were taken
+# 19:46-21:52 UTC (stamped 21:00), those in the 00:00 steps 08:48-10:47 UTC
+# (stamped 09:00).
+FEDS_OVERPASS_HOURS = 1.5  # nominal VIIRS overpasses: 01:30 / 13:30 local solar
+# Detections of one FEDS step lie within a few hours of its UTC stamp and steps
+# are 12 h apart, so anything within half a step of a stamp belongs to it.
+FEDS_HALF_STEP = timedelta(hours=6)
+
+
+def feds_label_to_utc(label: datetime, lon: float) -> datetime:
+    """UTC overpass time of a FEDS half-day label at longitude ``lon``.
+
+    ``label + 1.5 h - lon/15 h``, rounded to the hour. A step only holds
+    detections from the label's UTC date, so the result is capped at the end of
+    that date (this matters only west of ~157.5 W, e.g. western Alaska, where
+    the day overpass falls after 00:00 UTC). FEDS-MTBS covers the US, where this
+    holds; it is not meant for the eastern hemisphere.
+    """
+    label = pd.Timestamp(label).to_pydatetime()
+    shift = timedelta(hours=math.floor(FEDS_OVERPASS_HOURS - lon / 15.0 + 0.5))
+    end_of_day = datetime.combine(label.date(), datetime.min.time()) + timedelta(days=1)
+    return min(label + shift, end_of_day)
+
+
+def feds_longitude(gpkg_path: str) -> float:
+    """Centre longitude (EPSG:4326) of a fire's FEDS perimeter extent.
+
+    The one longitude used to convert all of a fire's FEDS times, so its
+    perimeter, fireline and firepix stamps stay identical to each other.
+    """
+    minx, _, maxx, _ = pyogrio.read_info(
+        gpkg_path, layer="perimeter", force_total_bounds=True)["total_bounds"]
+    return (float(minx) + float(maxx)) / 2.0
+
+
+def feds_times_to_utc(labels: pd.Series, lon: float) -> pd.Series:
+    """Vectorized :func:`feds_label_to_utc` over a column of FEDS labels."""
+    labels = pd.to_datetime(labels)
+    return pd.Series([feds_label_to_utc(t, lon) for t in labels],
+                     index=labels.index, dtype="datetime64[ns]")
+
+
+def read_feds_layer(gpkg_path: str, layer: str, utc: bool = True) -> gpd.GeoDataFrame:
+    """Read one layer of a FEDS GeoPackage with ``t`` converted to UTC.
+
+    ``utc=False`` keeps FEDS's own half-day labels (the fire-list cache stores
+    those, like the released fire list's ``ted``).
+    """
+    gdf = gpd.read_file(gpkg_path, layer=layer)
+    if utc and len(gdf):
+        gdf["t"] = feds_times_to_utc(gdf["t"], feds_longitude(gpkg_path))
+    return gdf
+
+
+def read_perimeter_gdf(gpkg_path: str, utc: bool = True) -> gpd.GeoDataFrame:
+    """Read a GeoPackage's ``perimeter`` layer (``t`` in UTC; see :func:`read_feds_layer`).
 
     A single entry point so the event-resolution path can read the layer once and
     share it across the progression-date and bounds helpers (which would otherwise
     each re-read the same file).
     """
-    return gpd.read_file(gpkg_path, layer='perimeter')
+    return read_feds_layer(gpkg_path, 'perimeter', utc=utc)
 
 
 def get_fire_progression_dates(
@@ -334,9 +398,10 @@ def perimeter_frames(
 
     Returns:
         ``(timestamps, geometries)``, in ascending time order and the same
-        length. Geometries are ``MultiPolygon`` in EPSG:4326.
+        length. Timestamps are UTC (:func:`read_feds_layer`). Geometries are
+        ``MultiPolygon`` in EPSG:4326.
     """
-    gdf = gpd.read_file(gpkg_path, layer='perimeter')
+    gdf = read_perimeter_gdf(gpkg_path)
     gdf = gdf.sort_values('t').reset_index(drop=True)
 
     timestamps: list[datetime] = []
@@ -518,7 +583,7 @@ def process_fireline(
     assert all(a <= b for a, b in zip(axis, axis[1:])), (
         "fireline axis must be sorted ascending (bucketing uses bisect)")
 
-    gdf = gpd.read_file(gpkg_path, layer='fireline')
+    gdf = read_feds_layer(gpkg_path, 'fireline')
     gdf = gdf.sort_values('t').reset_index(drop=True)
 
     obs_timestamps: list[datetime] = []
@@ -603,7 +668,9 @@ def process_fireline_max_frp(
     by 375 m to capture nearby FRP values, takes the maximum FRP within
     that dilated region, and assigns it uniformly to every pixel of that
     segment.  Different segments receive independent max-FRP values.
-    Pixels outside the fireline mask are set to zero.
+    Pixels outside the fireline mask are set to zero. Each fireline frame uses
+    the latest FRP raster from its own FEDS step or earlier (never a later
+    overpass); a frame with no such raster is all zeros.
 
     Args:
         task_info: Task configuration with grid parameters.
@@ -616,7 +683,7 @@ def process_fireline_max_frp(
         DataLayer containing float32 rasters with per-segment
         max-FRP values, in MW.
     """
-    from scipy.ndimage import binary_dilation, label
+    from scipy.ndimage import binary_dilation, find_objects, label
 
     log.info(f"Processing fireline_max_frp for event_id: {task_info.event_id}")
 
@@ -652,13 +719,15 @@ def process_fireline_max_frp(
     result_timestamps = []
 
     for fl_mask, fl_time in zip(fireline_masks, fireline_ts):
-        # Find the closest FRP raster in time
+        # Latest FRP raster observed by this fireline's FEDS step: stamped no
+        # later than half a step after it. Never a later overpass -- a night
+        # fireline (~09:00 UTC in California) is about as close to the next
+        # day pass as to the previous one, and taking the next would leak the
+        # future into a frame meant to seed a forecast.
         best_idx = None
-        best_diff = None
         for idx, ft in enumerate(frp_ts):
-            diff = abs((ft - fl_time).total_seconds())
-            if best_diff is None or diff < best_diff:
-                best_diff = diff
+            if ft <= fl_time + FEDS_HALF_STEP and (
+                    best_idx is None or ft >= frp_ts[best_idx]):
                 best_idx = idx
 
         if best_idx is None:
@@ -673,18 +742,30 @@ def process_fireline_max_frp(
 
         out = np.zeros(task_info.shape, dtype=np.float32)
 
-        for seg_id in range(1, n_segments + 1):
-            seg_mask = labeled == seg_id
+        # Work inside each segment's bounding box padded by the dilation
+        # radius: the dilated footprint cannot extend beyond it, so the
+        # result is identical to a full-frame dilation at a fraction of the
+        # cost (large complexes have hundreds of segments per frame).
+        H, W = labeled.shape
+        for seg_id, sl in enumerate(find_objects(labeled), start=1):
+            if sl is None:
+                continue
+            r0 = max(sl[0].start - radius_px, 0)
+            r1 = min(sl[0].stop + radius_px, H)
+            c0 = max(sl[1].start - radius_px, 0)
+            c1 = min(sl[1].stop + radius_px, W)
+            win = (slice(r0, r1), slice(c0, c1))
+            seg_mask = labeled[win] == seg_id
 
             # Dilate this segment's mask by 375 m to capture nearby FRP
             search_mask = binary_dilation(seg_mask, structure=struct)
 
             # Max FRP within the dilated region of this segment
-            masked_frp = frp_raster[search_mask]
+            masked_frp = frp_raster[win][search_mask]
             seg_max = float(masked_frp.max()) if masked_frp.size > 0 else 0.0
 
             # Assign uniform value to this segment's pixels
-            out[seg_mask] = seg_max
+            out[win][seg_mask] = seg_max
 
         result_rasters.append(out)
         result_timestamps.append(fl_time)

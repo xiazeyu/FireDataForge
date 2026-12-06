@@ -466,9 +466,20 @@ def plot_time_series(event_id: str, layer_name: str, output_dir: str = 'output',
     
     n_cols = min(4, n_frames)
     n_rows = (n_frames + n_cols - 1) // n_cols
-    
-    fig, axes = plt.subplots(n_rows, n_cols, figsize=(4 * n_cols + 1, 3.5 * n_rows))
-    fig.suptitle(f'{event_id} - {layer_name} Time Series', fontsize=12)
+
+    first = next((f for f in data_obj.data if isinstance(f, np.ndarray)), None)
+    aspect = (first.shape[0] / first.shape[1]) if first is not None else 1.0
+    panel_w = 4.0
+    panel_h = float(np.clip(panel_w * aspect, 1.6, 4.0)) + 0.35  # + title line
+
+    panel_title_in = 0.3
+    title_in, bottom_in, cbar_in = panel_title_in + 0.3, 0.15, 1.0
+    fig_w = panel_w * n_cols + cbar_in
+    fig_h = panel_h * n_rows + title_in + bottom_in
+
+    fig, axes = plt.subplots(n_rows, n_cols, figsize=(fig_w, fig_h))
+    fig.suptitle(f'{event_id} - {layer_name} Time Series', fontsize=12,
+                 y=1 - (title_in - panel_title_in) / fig_h, va='bottom')
     
     axes = axes.flatten() if n_frames > 1 else [axes]
     
@@ -476,7 +487,7 @@ def plot_time_series(event_id: str, layer_name: str, output_dir: str = 'output',
     for idx, frame in enumerate(data_obj.data):
         title = f"Frame {idx + 1}"
         if data_obj.timestamps and idx < len(data_obj.timestamps):
-            title = data_obj.timestamps[idx].strftime('%Y-%m-%d %H:%M')
+            title = data_obj.timestamps[idx].strftime('%Y-%m-%d %H:%MZ')  # UTC
         
         im = axes[idx].imshow(frame, cmap=cmap, interpolation='nearest',
                               vmin=vmin, vmax=vmax)
@@ -487,11 +498,16 @@ def plot_time_series(event_id: str, layer_name: str, output_dir: str = 'output',
     for idx in range(n_frames, len(axes)):
         axes[idx].axis('off')
     
-    # Reserve right margin for the colorbar, then add it in a dedicated axes
-    fig.subplots_adjust(right=0.88)
+
+    fig.subplots_adjust(left=0.1 / fig_w, right=1 - cbar_in / fig_w,
+                        top=1 - title_in / fig_h, bottom=bottom_in / fig_h,
+                        wspace=0.04, hspace=0.35 / panel_h)
     if images:
         unit = f" ({data_obj.unit})" if data_obj.unit else ""
-        cbar_ax = fig.add_axes([0.90, 0.15, 0.02, 0.7])
+        cbar_h = min(0.7, 4.0 / fig_h)  # at most ~4 in tall on long figures
+        cbar_ax = fig.add_axes([1 - 0.7 * cbar_in / fig_w,
+                                1 - title_in / fig_h - cbar_h,
+                                0.15 / fig_w, cbar_h])
         fig.colorbar(images[0], cax=cbar_ax, label=f"{layer_name}{unit}")
     
     # Save figure

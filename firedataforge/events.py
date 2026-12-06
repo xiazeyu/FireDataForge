@@ -20,11 +20,12 @@ from firedataforge.constants import (
     DEFAULT_FIRELIST_CACHE, FEDS_DIR,
 )
 from firedataforge.sources.feds import (
-    find_event_gpkg, get_fire_progression_dates, get_perimeter_bounds,
-    get_perimeter_hull_wkt,
+    feds_label_to_utc, find_event_gpkg, get_fire_progression_dates,
+    get_perimeter_bounds, get_perimeter_hull_wkt,
     index_event_gpkgs, read_perimeter_gdf,
 )
 from firedataforge.sources.mtbs import PROVISIONAL_IA, iter_all_events, query_mtbs
+from firedataforge.sources.weather import hrrr_domain_for
 from firedataforge.schemas import FireEvent, ProcessingTask
 
 log = logging.getLogger(__name__)
@@ -48,6 +49,25 @@ def _maybe_dt(value: Any) -> Optional[datetime]:
         return None if pd.isna(ts) else ts.to_pydatetime()
     except (ValueError, TypeError):
         return None
+
+
+class OutsideHrrrCoverage(ValueError):
+    """The fire lies outside every HRRR domain, so it is excluded.
+
+    CONUS HRRR and HRRR-Alaska cover the 49 continental states; Hawaii and
+    Puerto Rico fires would have no weather layers and are not processed.
+    """
+
+
+def local_midnight_to_utc(day: datetime, lon: float) -> datetime:
+    """UTC time of the local midnight that starts calendar date ``day`` at ``lon``.
+
+    MTBS ignition dates are local calendar dates. Local time is taken as solar
+    time (``lon/15`` h, rounded to the hour), within about an hour of the civil
+    time zone -- close enough for a window that spans the whole ignition day.
+    """
+    midnight = datetime.combine(day.date(), datetime.min.time())
+    return midnight + timedelta(hours=math.floor(0.5 - lon / 15.0))
 
 
 def _read_firelist_csv(path: Optional[str]) -> dict[str, dict]:
@@ -215,6 +235,12 @@ def _resolve_fire_event(
     falls back to ``t_start`` + :data:`DEFAULT_FIRE_WINDOW_DAYS`, a blind estimate
     that :func:`get_task_info` flags so downstream consumers know it is approximate.
     The released fire list's ``bounds`` is the MTBS final-perimeter envelope.
+
+    The returned ``t_start``/``t_end`` are UTC. The GeoPackage path converts on
+    read (:func:`~firedataforge.sources.feds.read_feds_layer`); otherwise the
+    record's dates are converted here: ``Ig_Date``/``tst`` is a local calendar
+    date (its local midnight becomes UTC) and ``Ted``/``ted`` a FEDS half-day
+    label (:func:`~firedataforge.sources.feds.feds_label_to_utc`).
     """
     year = int(record["year"])
     t_start = record.get("t_start") or datetime(year, 1, 1)
@@ -238,15 +264,29 @@ def _resolve_fire_event(
             event_id, year, gpkg_path=gpkg_path, perimeter_gdf=perimeter_gdf) or bounds
         aoi_wkt = get_perimeter_hull_wkt(
             event_id, year, gpkg_path=gpkg_path, perimeter_gdf=perimeter_gdf)
-    elif t_end is None:
-        # No local GeoPackage and no explicit end date -> blind fallback window.
-        t_end = t_start + timedelta(days=DEFAULT_FIRE_WINDOW_DAYS)
-        log.warning(
-            f"No end date for {event_id} (no FEDS perimeter GeoPackage and no "
-            f"fire-list end date); estimating t_end = t_start + "
-            f"{DEFAULT_FIRE_WINDOW_DAYS} days ({t_start.date()} -> "
-            f"{t_end.date()}). FEDS-derived perimeter/fireline layers will be skipped."
-        )
+    else:
+        # No GeoPackage: move the record's dates from their sources' conventions
+        # (local ignition date, FEDS end label) to UTC at the fire's longitude.
+        if bounds is not None:
+            lon = (bounds[0] + bounds[2]) / 2.0
+            t_start = local_midnight_to_utc(t_start, lon)
+            if t_end is not None:
+                t_end = feds_label_to_utc(t_end, lon)
+        if t_end is None:
+            # No explicit end date either -> blind fallback window.
+            t_end = t_start + timedelta(days=DEFAULT_FIRE_WINDOW_DAYS)
+            log.warning(
+                f"No end date for {event_id} (no FEDS perimeter GeoPackage and no "
+                f"fire-list end date); estimating t_end = t_start + "
+                f"{DEFAULT_FIRE_WINDOW_DAYS} days ({t_start.date()} -> "
+                f"{t_end.date()}). FEDS-derived perimeter/fireline layers will be "
+                f"skipped."
+            )
+
+    if bounds is not None and hrrr_domain_for(bounds) is None:
+        raise OutsideHrrrCoverage(
+            f"{event_id} lies outside HRRR coverage (CONUS and Alaska); fires in "
+            f"Hawaii and Puerto Rico have no weather layers and are excluded")
 
     return FireEvent(
         event_id=event_id,
@@ -348,8 +388,11 @@ def build_firelist(
                 gpkg = gpkg_index.get(event_id)
                 if gpkg and record.get("t_end") is None:
                     try:
+                        # Stored as a FEDS label, like the released list's
+                        # ``ted``; _resolve_fire_event converts it to UTC.
                         _, record["t_end"] = get_fire_progression_dates(
-                            event_id, int(record["year"]), gpkg_path=gpkg)
+                            event_id, int(record["year"]), gpkg_path=gpkg,
+                            perimeter_gdf=read_perimeter_gdf(gpkg, utc=False))
                     except Exception:
                         pass
                 writer.writerow(_firelist_row(record))
@@ -437,6 +480,8 @@ def get_fire_info(
 
     Raises:
         RuntimeError: If the event cannot be resolved from any source.
+        OutsideHrrrCoverage: If the fire lies outside every HRRR domain
+            (Hawaii, Puerto Rico); such fires are excluded.
     """
     # Sources 1-3, in the order configured by the setup wizard's step [5/5].
     for source in metadata_priority():

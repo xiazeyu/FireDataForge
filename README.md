@@ -24,7 +24,7 @@ If you use FireDataForge, please cite it — see [Citation](#citation).
 | 3DEP | Bare-earth elevation, plus a colored hill-shade RGB visualization derived from it | 1 m | Static | `elevation`, `terrain_rgb` |
 | LANDFIRE | Canopy fuel layers: canopy bulk density and percent canopy cover | 30 m | Static | `canopy_bulk_density`, `canopy_cover` |
 | NIFC IFPH (recent burns) | Most-recent burn year per pixel, rasterized from NIFC InteragencyFirePerimeterHistory perimeters that intersect the AOI in the prior N years (default 5; same-year fires only included if contained before the current event's `t_start`) | task grid (default 30 m) | Updated ~monthly | `recent_burn` |
-| HRRR | Near-surface weather forecast fields: 2 m relative humidity and 10 m wind components | 3 km | Hourly | `r2`, `u10`, `v10` |
+| HRRR | Near-surface weather forecast fields: 2 m relative humidity and 10 m wind components (CONUS HRRR; HRRR-Alaska for Alaskan fires) | 3 km | Hourly (Alaska: every 3 h) | `r2`, `u10`, `v10` |
 | Global Building Atlas | Per-building height estimates rasterized to a regular grid | 3 m | Static | `building_height` |
 | WorldCover | Global land cover classification (11 classes) | 10 m | Static | `landcover` |
 | Global LAI | Leaf Area Index retrieved from Sentinel-2 surface reflectance | 10 m | Single global snapshot | `lai` |
@@ -78,7 +78,7 @@ precedence, so you can override per-run, e.g. `FIRMS_MAP_KEY=... python main.py 
 | Earth Engine auth + project | `earthengine` creds + project from `earthengine set_project` (optional `EARTHENGINE_PROJECT` override in `.env`) | `elevation`, `terrain_rgb`, `canopy_bulk_density`, `canopy_cover`, `building_height`, `landcover`, `lai`, `sentinel2_rgb` | those layers are **skipped**; all others still run |
 | NASA FIRMS MAP_KEY | `FIRMS_MAP_KEY` | `frp_daytime`, `frp_nighttime` for any year (streamed from the FIRMS Area API) | pre-2025 events fall back to the bundled FEDS firepix archive; otherwise FRP is skipped |
 | FEDS-MTBS archive (Zenodo) | optional full archive under `datasets/FEDS25MTBS/` | `burn_perimeter`, `fireline`, `fireline_max_frp`, perimeter-masked FRP, and the tightest fire window | auto-streamed per fire from [Zenodo](https://doi.org/10.5281/zenodo.20187962) into `cache/` at run time; set `FIREDATAFORGE_LAZY_FETCH=0` to disable, then those layers skip and FRP comes from FIRMS unmasked |
-| *(none)* | — | `wui`, `recent_burn`, `hrrr` | no credential needed; fetched from public services at run time (skipped fail-soft if a service is unreachable; `hrrr` only covers events on/after 2014-09-30) |
+| *(none)* | — | `wui`, `recent_burn`, `hrrr` | no credential needed; fetched from public services at run time (skipped fail-soft if a service is unreachable; `hrrr` only covers events on/after 2014-09-30, in Alaska on/after 2018-09-17) |
 
 The pipeline is **fail-soft**: a missing dependency, an unauthenticated service, or
 a server under maintenance only disables the layers that need it — every other layer
@@ -393,7 +393,7 @@ layer, so a partial run is self-documenting:
   "name": "SADDLERIDGE", "year": 2019, "status": "partial",
   "crs": "EPSG:5070", "resolution_m": 30, "shape": [275, 377],
   "buffer_m": 600, "aoi_mode_requested": "tight", "aoi_mode_effective": "bbox",
-  "t_start": "2019-10-01T12:00:00", "t_end": "2019-10-16T12:00:00",
+  "t_start": "2019-10-01T08:00:00", "t_end": "2019-10-16T08:00:00",
   "t_end_estimated": true,
   "has_feds_archive": false, "earth_engine": true, "firms_key": true,
   "notes": ["t_end is an estimate (t_start + 15 days): no FEDS perimeter ...",
@@ -437,6 +437,20 @@ DataArrays or re-projecting them when preparing publication figures.
 > files for no added detail). Each records its grid size in
 > `current_resolution`; reconstruct their grid from the shared `bounds` and the
 > array's own shape, not from `coordinates.npz`.
+>
+> **Coverage.** CONUS fires use HRRR (hourly analyses, from 2014-09-30) and
+> Alaskan fires HRRR-Alaska (analyses every 3 h, archive from 2018-09-17;
+> `note['hrrr_model']`, `note['cadence_hours']`). Fires outside both domains (
+> Hawaii, Puerto Rico) have no weather and are **excluded**: the event is not
+> processed and its `task_summary.json` gets `"status": "excluded"` (counted
+> separately in `batch_summary.json`).
+>
+> **Wind components follow the task grid.** HRRR stores u/v relative to its own
+> projected grid; FireDataForge rotates them onto the task CRS's axes — `u10`
+> toward +x (increasing column), `v10` toward +y (up the image) — so
+> `atan2(v10, u10)` is the direction the wind blows toward on the raster. The
+> turn is under 1.5° for CONUS HRRR on `EPSG:5070`, but 14–24° for HRRR-Alaska's
+> polar stereographic grid.
 
 ```python
 from main import load_numpy
@@ -709,7 +723,7 @@ value**; the sentinel follows the data *type*, so check this table (and each lay
 | `recent_burn` | float | `NaN` = pixel never burned in the lookback window (stated explicitly in the layer `unit`) |
 | `frp_daytime`, `frp_nighttime`, `fireline_max_frp` | float | `0` = no active-fire detection at/near the pixel (FRP is a conserved *share* of MW, so `0` means "no fire", not "missing") |
 | `burn_perimeter`, `fireline` | bool | `False` (`0`) = outside the perimeter / not on the fireline at that timestep; `True` (`1`) = inside |
-| `r2`, `u10`, `v10` (HRRR) | float | dense over CONUS — no per-pixel nodata in practice |
+| `r2`, `u10`, `v10` (HRRR) | float | dense over CONUS and Alaska — no per-pixel nodata in practice |
 | `sentinel2_rgb`, `terrain_rgb` | uint8 | display layers; `0` where the source mosaic had no pixel |
 
 **Timestep level — the per-source datetime cursor.** Time-varying layers
@@ -721,8 +735,10 @@ HRRR hourly — and **each keeps its own timestamp vector**, so cadences are nev
 resampled onto a shared clock. A consumer reads each layer through a *datetime
 cursor*: at simulation time `t`, take the frame at the most recent
 `timestamps[i] <= t` for that layer, advancing each source independently — the same
-"most-recent observation ≤ t" rule the pipeline itself uses to mask FRP to the live
-perimeter (`firedataforge/sources/frp.py`). Consequences:
+"most-recent observation ≤ t" rule the pipeline itself uses to mask FRP to the
+perimeter of the FEDS step its detections belong to (`firedataforge/sources/frp.py`)
+and to give each `fireline_max_frp` frame the FRP of its own or an earlier overpass,
+never a later one. Consequences:
 
 - **A skipped or missing overpass is a no-op:** the previous frame stays current
   until the next real observation. The pipeline never forward-fills synthetic values
@@ -731,10 +747,38 @@ perimeter (`firedataforge/sources/frp.py`). Consequences:
 - **The cursor never exposes a not-yet-valid observation:** it cannot return a frame
   whose timestamp is after `t`, so temporal alignment is correct by construction —
   there is nothing to "synchronize" after the fact.
+- **Every timestamp is UTC** (naive `datetime`s on one clock), so frames from
+  different sources and fires in different time zones compare directly.
+  FEDS does not store UTC: its `t` is the UTC *date* of a half-day step plus a
+  nominal hour, `00:00` for the night VIIRS overpass (~01:30 local solar time)
+  and `12:00` for the day overpass (~13:30). FireDataForge converts every FEDS
+  time it reads (perimeter, fireline, firepix FRP) to the overpass time in UTC,
+  `label + 1.5 h − lon/15 h` at the fire's centre longitude, rounded to the hour
+  (≤ 1 h; one shift per fire, so its layers keep identical stamps). In California
+  that is `+9 h`/`+10 h`: Palisades' first perimeter is `2025-01-07T21:00`, whose
+  VIIRS detections were acquired 19:46–21:52 UTC per FIRMS. FIRMS acquisition
+  times are UTC already; an FRP frame groups one overpass (time bins laid out in
+  local solar time, so the Alaskan day overpass that straddles 00:00 UTC is not
+  cut in two) and is stamped on the same overpass grid as the perimeter, so FRP
+  from either source and the perimeter of its overpass share one timestamp.
+  HRRR analyses are fetched for the same UTC hours. Without a FEDS GeoPackage,
+  the MTBS ignition date (a local calendar date) starts the window at its local
+  midnight in UTC (local solar time, 0–3 h after civil midnight; the FRP window's
+  6 h margin covers that).
+  West of 157.5° W (western Alaska) the day overpass spans 00:00 UTC, so
+  FEDS — which steps by UTC date — splits it across two steps; their stamps stay
+  at the end of the step's UTC date, never before its detections.
 - **Out-of-window / empty sources are excluded upstream:** every frame is bounded to
-  the event's active-burning window (`t_start`–`t_end`); a source with zero valid
-  observations in that window degrades to the layer-level fail-soft case above rather
-  than emitting empty frames.
+  the event's active-burning window (`t_start`–`t_end`, the first and last FEDS
+  steps; FRP keeps the whole first and last overpasses, ±6 h around those stamps);
+  a source with zero valid observations in that window degrades to the layer-level
+  fail-soft case above rather than emitting empty frames.
+- **HRRR hours missing from the archive stay missing.** Individual HRRR
+  analysis files are absent from every public mirror for a small fraction of
+  hours (≈2 % of 2017, for example). Such an hour is simply not in the `r2`/
+  `u10`/`v10` timestamp vector and is listed in the event's `data_gaps.json`;
+  the datetime cursor above carries the previous hour forward. Transient
+  download failures are retried three times before being recorded as a gap.
 
 Beyond gaps, every `.npz` envelope is self-describing: it carries `source`
 (provenance/attribution), `unit`, `native_resolution` (the source's resolution in

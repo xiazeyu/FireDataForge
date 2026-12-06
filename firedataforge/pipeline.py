@@ -5,15 +5,15 @@ import logging
 import os
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Callable, Literal, Optional
 
 from tqdm import tqdm
 
 from firedataforge.config import _firms_map_key, gee_ready
 from firedataforge.constants import DEFAULT_FIRE_WINDOW_DAYS, FIRELIST_CACHE_NAME
-from firedataforge.events import get_fire_info, get_task_info
-from firedataforge.io import DATA_EXT, save_coordinates, save_numpy
+from firedataforge.events import OutsideHrrrCoverage, get_fire_info, get_task_info
+from firedataforge.io import DATA_EXT, layer_files, load_numpy, save_coordinates, save_numpy
 from firedataforge.sources.feds import (
     find_event_gpkg, interpolate_burn_perimeter, process_feds25mtbs,
     process_fireline, process_fireline_max_frp,
@@ -104,7 +104,7 @@ def process_single_fire(
     """
     summary: dict[str, Any] = {
         "event_id": event_id,
-        "generated_at": datetime.now().isoformat(timespec="seconds"),
+        "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "status": "ok",
         "notes": [],
         "layers": {},
@@ -124,6 +124,12 @@ def process_single_fire(
                                   buffer=args.buffer, crs=args.crs,
                                   cache_dir=args.cache_dir,
                                   aoi_mode=args.aoi_mode)
+    except OutsideHrrrCoverage as exc:
+        log.warning(f"[{event_id}] excluded: {exc}")
+        summary["status"] = "excluded"
+        summary["reason"] = str(exc)
+        _write_task_summary(args.output_dir, event_id, summary)
+        return summary
     except Exception as exc:
         log.error(f"[{event_id}] cannot resolve event: {exc}")
         summary["status"] = "error"
@@ -286,9 +292,15 @@ def process_single_fire(
                 built[key] = layers
                 if status == "ok":
                     save_and_record(key, layers)
-                    if key == "hrrr" and layers and layers[0].note.get("data_gaps"):
-                        write_data_gap_log(task_info, layers[0].note["data_gaps"],
-                                           args.output_dir)
+                    if key == "hrrr" and layers:
+                        note = layers[0].note
+                        gap_path = os.path.join(args.output_dir, event_id,
+                                                "data_gaps.json")
+                        if note.get("data_gaps"):
+                            write_data_gap_log(task_info, note["data_gaps"],
+                                               args.output_dir)
+                        elif os.path.exists(gap_path):
+                            os.remove(gap_path)  # a clean rerun supersedes old gaps
                 else:
                     record(key, status, reason=reason)
 
@@ -313,6 +325,37 @@ def process_single_fire(
                 record("fireline_max_frp", "failed", reason=repr(exc))
 
     # --- Finalize ---
+    if only is not None:
+        # A partial (``--only``) run refreshes just its own layers; keep the
+        # previous summary's entries for everything else so the file still
+        # describes the whole event directory.
+        prev_path = os.path.join(args.output_dir, event_id, "task_summary.json")
+        try:
+            with open(prev_path) as fh:
+                prev_layers = json.load(fh).get("layers", {})
+        except (OSError, ValueError):
+            prev_layers = {}
+        summary["layers"] = {**prev_layers, **summary["layers"]}
+        # Layers that exist on disk but are in neither summary (e.g. an older
+        # partial run overwrote the file) are listed from their .npz so the
+        # summary still inventories the whole directory.
+        listed = {f for v in summary["layers"].values() for f in v.get("files", [])}
+        event_dir = os.path.join(args.output_dir, event_id)
+        for path in layer_files(event_dir):
+            fname = os.path.basename(path)
+            stem = os.path.splitext(fname)[0]
+            if fname in listed:
+                continue
+            key = LAYER_ALIASES.get(stem, stem)
+            entry = summary["layers"].setdefault(key, {"status": "ok", "files": []})
+            entry["files"].append(fname)
+            try:
+                layer = load_numpy(path)
+                if layer.timestamps is not None:
+                    entry["n_frames"] = len(layer.data)
+            except Exception:  # unreadable file: still list it, without a count
+                pass
+
     def by_status(status: str) -> list[str]:
         return [k for k, v in summary["layers"].items() if v["status"] == status]
     summary["counts"] = {s: len(by_status(s)) for s in ("ok", "skipped", "failed")}
@@ -395,13 +438,13 @@ def process_batch(
             event_id, result = future.result()
             all_results[event_id] = result
 
-    tally = {"ok": 0, "partial": 0, "error": 0}
+    tally = {"ok": 0, "partial": 0, "error": 0, "excluded": 0}
     for result in all_results.values():
         tally[result.get("status", "ok") if result.get("status") in tally else "ok"] += 1
 
     summary = {
         "total": len(event_ids),
-        "generated_at": datetime.now().isoformat(timespec="seconds"),
+        "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         **tally,
         "events": {
             eid: {
@@ -420,7 +463,7 @@ def process_batch(
 
     log.info("=" * 60)
     log.info(f"Batch complete: {tally['ok']} ok, {tally['partial']} partial, "
-             f"{tally['error']} error -> {summary_path}")
+             f"{tally['error']} error, {tally['excluded']} excluded -> {summary_path}")
     log.info("=" * 60)
     return all_results
 

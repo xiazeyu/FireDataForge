@@ -75,6 +75,13 @@ def _ensure_ee_initialized() -> None:
                 raise
 
 
+# Earth Engine rejects computePixels requests above 48 MiB (50331648 bytes).
+# Leave headroom for the response envelope.
+GEE_MAX_REQUEST_BYTES = 40 * 1024 * 1024
+# Size the strips for the worst case (float64 pixels) so any band type fits.
+GEE_WORST_CASE_BYTES_PER_PX = 8
+
+
 def _download_processed_image(
     image: ee.Image,
     task_info: ProcessingTask,
@@ -95,31 +102,45 @@ def _download_processed_image(
     """
     _ensure_ee_initialized()
 
-    roi = ee.Geometry.Rectangle(task_info.bounds, task_info.crs, False)
-
     log.info(f"Downloading band '{band_name}' via geemap...")
 
-    try:
-        image = image.select(band_name).reproject(
-            crs=task_info.crs,
-            scale=task_info.resolution
-        )
-        data = geemap.ee_to_numpy(
-            image,
-            region=roi,
-        )
-    except Exception as e:
-        log.error(f"Error downloading with geemap: {e}")
-        raise e
+    image = image.select(band_name).reproject(
+        crs=task_info.crs,
+        scale=task_info.resolution
+    )
 
-    if data is None:
-        raise ValueError("Download failed: geemap returned None.")
+    # Earth Engine caps a single computePixels request at 48 MiB. Large AOIs
+    # (e.g. a 4000 x 2500 px float grid, ~80 MB) are fetched as horizontal
+    # strips on the same pixel grid and stitched back together.
+    height, width = task_info.shape
+    minx, miny, maxx, maxy = task_info.bounds
+    res = task_info.resolution
+    rows_per_strip = max(1, GEE_MAX_REQUEST_BYTES // (width * GEE_WORST_CASE_BYTES_PER_PX))
+    n_strips = -(-height // rows_per_strip)
+    if n_strips > 1:
+        log.info(f"AOI {height}x{width} exceeds the Earth Engine request limit; "
+                 f"downloading '{band_name}' in {n_strips} strips")
 
-    # geemap.ee_to_numpy typically returns shape (Height, Width, Bands).
-    # If the result is 3D with a single band channel, squeeze it to 2D (Height, Width)
-    # to match the behavior of the original NPY extraction.
-    assert data.ndim == 3 and data.shape[2] == 1
-    data = np.squeeze(data, axis=2)
+    strips: list[np.ndarray] = []
+    for r0 in range(0, height, rows_per_strip):
+        r1 = min(r0 + rows_per_strip, height)
+        strip_bounds = (minx, maxy - r1 * res, maxx, maxy - r0 * res)
+        roi = ee.Geometry.Rectangle(strip_bounds, task_info.crs, False)
+        try:
+            data = geemap.ee_to_numpy(image, region=roi)
+        except Exception as e:
+            log.error(f"Error downloading with geemap: {e}")
+            raise e
+        if data is None:
+            raise ValueError("Download failed: geemap returned None.")
+        # geemap.ee_to_numpy returns (Height, Width, Bands); squeeze the band axis.
+        assert data.ndim == 3 and data.shape[2] == 1
+        data = np.squeeze(data, axis=2)
+        assert data.shape == (r1 - r0, width), \
+            f"Strip rows {r0}:{r1} came back as {data.shape}, expected {(r1 - r0, width)}"
+        strips.append(data)
+
+    data = strips[0] if len(strips) == 1 else np.concatenate(strips, axis=0)
 
     log.info(f"Downloaded data shape: {data.shape}")
 

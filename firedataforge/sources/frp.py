@@ -22,12 +22,28 @@ from firedataforge.constants import (
     FIRMS_API_SOURCES, FIRMS_CACHE_NAME, FIRMS_FILES, FIRMS_USECOLS,
 )
 from firedataforge.schemas import DataLayer, ProcessingTask
+from firedataforge.sources.feds import (
+    FEDS_HALF_STEP, FEDS_OVERPASS_HOURS, feds_label_to_utc, feds_longitude,
+    feds_times_to_utc, find_event_gpkg,
+)
 
 log = logging.getLogger(__name__)
 
 # Module-level caches (avoid re-reading large CSVs across events).
 _firms_cache: dict = {}
 _firepix_cache: dict = {}
+
+
+def _frp_window(task_info: ProcessingTask) -> tuple[datetime, datetime]:
+    """UTC window of VIIRS detections that belong to the event's FEDS steps.
+
+    ``t_start``/``t_end`` are the UTC stamps of the first and last perimeter
+    steps, but a step's detections spread a couple of hours either side of its
+    stamp (several satellites and orbits), so the window is widened by half a
+    step: the first and last overpasses are kept whole, and no detection from
+    the step before or after is let in.
+    """
+    return task_info.t_start - FEDS_HALF_STEP, task_info.t_end + FEDS_HALF_STEP
 
 
 def _atomic_write_csv(df: pd.DataFrame, path: str) -> None:
@@ -261,9 +277,8 @@ def _load_firms_data(
     min_lat -= buffer_deg
     max_lat += buffer_deg
 
-    # Time bounds (use exact task time range, no buffer to avoid empty first frame)
-    t_start = task_info.t_start
-    t_end = task_info.t_end
+    # Time bounds: the event's FEDS steps in UTC (FIRMS acq times are UTC).
+    t_start, t_end = _frp_window(task_info)
 
     # Gather candidate source frames (each carrying the FIRMS_USECOLS schema plus
     # a parsed ``t`` column). Prefer streaming the exact slice from the FIRMS Area
@@ -443,6 +458,15 @@ def _load_firepix_data(
     # Select relevant columns
     output = df[['Lat', 'Lon', 'FRP', 'Confidence', 'DNFlag', 't', 'Event_ID']].copy()
 
+    # Firepix ``t`` is the FEDS half-day label, not an acquisition time: move it
+    # to UTC exactly as the perimeter's (same longitude -> identical stamps).
+    gpkg_path = find_event_gpkg(task_info.event_id, task_info.year, cache_dir=cache_dir)
+    if gpkg_path is None:
+        raise FileNotFoundError(
+            f"Firepix times for {task_info.event_id} need its FEDS GeoPackage "
+            "(for the longitude that converts them to UTC)")
+    output["t"] = feds_times_to_utc(output["t"], feds_longitude(gpkg_path))
+
     log.info(f"Loaded {len(output)} firepix points for event {task_info.event_id}")
     return output
 
@@ -572,6 +596,66 @@ def _rasterize_point_max(
     return raster.astype(np.float32)
 
 
+def _frp_longitude(task_info: ProcessingTask, cache_dir: str = CACHE_DIR) -> float:
+    """Longitude that puts an event's FRP frames on its perimeter's time grid.
+
+    The FEDS perimeter's own (:func:`~firedataforge.sources.feds.feds_longitude`)
+    when the event has a GeoPackage, so FRP and perimeter stamps match exactly;
+    otherwise the centre of the task bounds.
+    """
+    gpkg_path = find_event_gpkg(task_info.event_id, task_info.year, cache_dir=cache_dir)
+    if gpkg_path is not None:
+        return feds_longitude(gpkg_path)
+    minx, miny, maxx, maxy = task_info.bounds
+    lon, _ = Transformer.from_crs(task_info.crs, "EPSG:4326", always_xy=True).transform(
+        (minx + maxx) / 2.0, (miny + maxy) / 2.0)
+    return float(lon)
+
+
+def _overpass_stamp(
+    times: pd.Series,
+    lon: float,
+    time_of_day: Literal['all', 'day', 'night'] = 'all',
+) -> datetime:
+    """UTC stamp of the overpass nearest ``times`` (their median), on the FEDS grid.
+
+    Candidates are FEDS step stamps (:func:`feds_label_to_utc`; day steps only
+    for a day layer, night only for a night one), the grid the perimeter and
+    fireline already sit on, so an FRP frame and the perimeter of its overpass
+    share one timestamp whatever the source and region: firepix times are on
+    the grid already, FIRMS acquisition times (spread over ~2 h, more at high
+    latitude) are snapped to it.
+    """
+    mid = times.median()
+    base = mid.normalize() - pd.Timedelta(days=1)
+    hours = {'day': (12,), 'night': (0,)}.get(time_of_day, (0, 12))
+    stamps = [feds_label_to_utc(base + pd.Timedelta(days=d, hours=h), lon)
+              for d in range(3) for h in hours]
+    return min(stamps, key=lambda st: abs(pd.Timestamp(st) - mid))
+
+
+def _overpass_groups(
+    t: pd.Series,
+    lon: float,
+    interval_hours: int,
+    time_of_day: Literal['all', 'day', 'night'] = 'all',
+) -> pd.Series:
+    """Start of the ``interval_hours`` bin holding each UTC time ``t``.
+
+    Bins are laid out in local solar time at ``lon`` so they never cut a VIIRS
+    overpass. A day or night layer's bins are centred on its overpass (13:30 /
+    01:30 local), the overpass then being as far as possible from either edge
+    (12 h for a 24 h bin; high-latitude day passes can spread over 10 h). For
+    ``'all'`` the edges sit at 07:30 / 19:30 local, midway between the two
+    overpasses. Returned as UTC, like ``t``.
+    """
+    centre = {'day': FEDS_OVERPASS_HOURS + 12.0, 'night': FEDS_OVERPASS_HOURS}.get(time_of_day)
+    start_local = (FEDS_OVERPASS_HOURS + 6.0 if centre is None
+                   else centre - interval_hours / 2.0)
+    edge = pd.Timedelta(hours=start_local - lon / 15.0)
+    return (t - edge).dt.floor(f"{interval_hours}h") + edge
+
+
 def _rasterize_fire_points(
     df: pd.DataFrame,
     task_info: ProcessingTask,
@@ -579,6 +663,8 @@ def _rasterize_fire_points(
     perimeter_timestamps: list[datetime],
     time_interval_hours: int = 12,
     point_max: bool = False,
+    time_of_day: Literal['all', 'day', 'night'] = 'all',
+    lon: Optional[float] = None,
 ) -> tuple[list[np.ndarray], list[datetime]]:
     """Rasterize fire points and apply perimeter masking.
 
@@ -593,6 +679,10 @@ def _rasterize_fire_points(
         perimeter_timestamps: List of perimeter timestamps.
         time_interval_hours: Time interval for grouping points.
         point_max: If True, keep the per-pixel max raw FRP instead of splatting.
+        time_of_day: Overpass the points come from; places the time bins
+            (:func:`_overpass_groups`) and frame stamps (:func:`_overpass_stamp`).
+        lon: Event longitude for both (:func:`_frp_longitude`); defaults to the
+            points' median longitude.
 
     Returns:
         Tuple of (list of FRP rasters, list of timestamps).
@@ -611,8 +701,12 @@ def _rasterize_fire_points(
     df["x"] = np.array(x)
     df["y"] = np.array(y)
 
-    # Group by time intervals
-    df["time_group"] = df["t"].dt.floor(f"{time_interval_hours}h")
+    # Group by time intervals laid out in local solar time around the VIIRS
+    # overpasses (_overpass_groups). Edges fixed at 00:00 / 12:00 UTC fall in
+    # the local afternoon in Alaska and cut its day overpass in two.
+    if lon is None:
+        lon = float(df["Lon"].median())
+    df["time_group"] = _overpass_groups(df["t"], lon, time_interval_hours, time_of_day)
     time_groups = sorted(df["time_group"].unique())
 
     rasters = []
@@ -632,11 +726,15 @@ def _rasterize_fire_points(
             resolution,
         )
 
-        # Use the first observation time in the group to preserve original timestep
-        target_time = group["t"].iloc[0].to_pydatetime()
+        # Stamp the frame with its overpass on the perimeter's time grid
+        target_time = _overpass_stamp(group["t"], lon, time_of_day)
 
-        # Apply perimeter mask
-        mask = _get_perimeter_mask_for_time(target_time, perimeter_masks, perimeter_timestamps)
+        # Mask with the perimeter of the FEDS step holding the group's last
+        # detection (stamped within half a step of it), which already includes
+        # these detections. The latest perimeter before the first detection
+        # would cut every pixel the fire grew into during this overpass.
+        mask_time = group["t"].max().to_pydatetime() + FEDS_HALF_STEP
+        mask = _get_perimeter_mask_for_time(mask_time, perimeter_masks, perimeter_timestamps)
         if mask is not None:
             raster = raster * mask.astype(np.float32)
 
@@ -657,7 +755,8 @@ def _load_frp_points(
     """Load and filter the VIIRS active-fire points for an event.
 
     Selects the source (FEDS25MTBS firepix for pre-2025 fires with a perimeter, else
-    NASA FIRMS), clips to the task window ``[t_start, t_end]``, and applies the VIIRS
+    NASA FIRMS), clips to the task window ``[t_start, t_end]`` widened by half a
+    FEDS step (:func:`_frp_window`; all times UTC), and applies the VIIRS
     day/night overpass filter (on the ``DNFlag``, which is correct regardless of
     clock hour). Shared by the splatted FRP layers (:func:`process_frp`) and the
     point-max ``fireline_max_frp`` input (:func:`process_fireline_frp_points`).
@@ -670,7 +769,8 @@ def _load_frp_points(
         df = _load_firms_data(task_info, firms_dir, cache_dir=cache_dir)
 
     if not df.empty:
-        df = df[(df["t"] >= task_info.t_start) & (df["t"] <= task_info.t_end)].copy()
+        t_lo, t_hi = _frp_window(task_info)
+        df = df[(df["t"] >= t_lo) & (df["t"] <= t_hi)].copy()
     if time_of_day in ('day', 'night') and not df.empty:
         flag = "D" if time_of_day == 'day' else "N"
         df = df[df["DNFlag"].astype(str).str.upper().str.startswith(flag)].copy()
@@ -713,9 +813,11 @@ def process_frp(
         cache_dir: Cache root for on-the-fly FIRMS/firepix downloads (each under
             its own fixed subfolder).
 
-    Either way, frames are restricted to the task window
-    ``[task_info.t_start, task_info.t_end]`` so FRP shares the same temporal
-    extent as the perimeter/fireline layers.
+    Either way, frames are restricted to the overpasses of the task window's
+    FEDS steps (``[task_info.t_start, task_info.t_end]`` widened by half a step,
+    all UTC) so FRP shares the same temporal extent as the perimeter/fireline
+    layers. Frame timestamps are UTC acquisition times (FIRMS) or the UTC
+    stamps of the FEDS steps (firepix).
 
     Returns:
         DataLayer named ``frp`` / ``frp_daytime`` / ``frp_nighttime`` with one
@@ -789,8 +891,8 @@ def process_frp(
 
     # Rasterize fire points to grid with perimeter masking
     rasters, timestamps = _rasterize_fire_points(
-        df, task_info, perimeter_masks, perimeter_timestamps, time_interval_hours
-    )
+        df, task_info, perimeter_masks, perimeter_timestamps, time_interval_hours,
+        time_of_day=time_of_day, lon=_frp_longitude(task_info, cache_dir))
 
     log.info(f"Created {len(rasters)} time step rasters")
 
@@ -838,7 +940,8 @@ def process_fireline_frp_points(
         perimeter_masks, perimeter_timestamps = [], []
     rasters, timestamps = _rasterize_fire_points(
         df, task_info, perimeter_masks, perimeter_timestamps,
-        time_interval_hours, point_max=True)
+        time_interval_hours, point_max=True, time_of_day=time_of_day,
+        lon=_frp_longitude(task_info, cache_dir))
     return DataLayer(name="frp_points_max", data=rasters, timestamps=timestamps,
                      source="VIIRS Active Fire (per-pixel max)",
                      native_resolution=375, unit="MW")

@@ -286,7 +286,7 @@ def frp_conservation(event_dir: str) -> dict:
         return {}
     try:
         from firedataforge.sources.frp import (
-            _load_firepix_data, _load_firms_data, _rasterize_fire_points,
+            _frp_window, _load_firepix_data, _load_firms_data, _rasterize_fire_points,
         )
     except ImportError:
         return {}
@@ -301,7 +301,8 @@ def frp_conservation(event_dir: str) -> dict:
         return {}
     if df is None or df.empty:
         return {}
-    df = df[(df["t"] >= task.t_start) & (df["t"] <= task.t_end)]
+    t_lo, t_hi = _frp_window(task)  # the pipeline's clip (UTC, half-step margin)
+    df = df[(df["t"] >= t_lo) & (df["t"] <= t_hi)]
     if df.empty:
         return {}
     point_sum = float(df["FRP"].sum())
