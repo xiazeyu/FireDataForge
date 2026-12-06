@@ -151,6 +151,27 @@ def process_single_fire(
         "t_end": task_info.t_end.isoformat(),
         "t_end_estimated": task_info.t_end_estimated,
     })
+    if only is not None:
+        # A partial run adds layers to an existing directory, so its grid must
+        # match what is already there (e.g. Alaska outputs made under the old
+        # EPSG:5070 default vs today's EPSG:3338). Refuse rather than mix grids,
+        # and leave the existing summary untouched.
+        try:
+            with open(os.path.join(args.output_dir, event_id, "task_summary.json")) as fh:
+                prev = json.load(fh)
+        except (OSError, ValueError):
+            prev = {}
+        grid = {"crs": task_info.crs, "shape": list(task_info.shape),
+                "bounds": list(task_info.bounds)}
+        clash = {k: prev[k] for k in grid if k in prev and prev[k] != grid[k]}
+        if clash:
+            msg = (f"existing outputs are on another grid ({clash}) than this run "
+                   f"({ {k: grid[k] for k in clash} }); rerun without --only, or "
+                   f"match the earlier --crs/--resolution/--buffer/--aoi-mode")
+            log.error(f"[{event_id}] {msg}")
+            summary["status"] = "error"
+            summary["error"] = msg
+            return summary
     if task_info.t_end_estimated:
         summary["notes"].append(
             f"t_end is an estimate (t_start + {DEFAULT_FIRE_WINDOW_DAYS} days): no "

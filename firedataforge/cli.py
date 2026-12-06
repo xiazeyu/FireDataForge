@@ -54,8 +54,10 @@ def main() -> None:
                         choices=["tight", "bbox"],
                         help="AOI extent: 'tight' uses the fire's true projected "
                              "perimeter; 'bbox' uses the legacy lon/lat envelope")
-    parser.add_argument("--crs", "-c", type=str, default="EPSG:5070",
-                        help="Target coordinate reference system")
+    parser.add_argument("--crs", "-c", type=str, default=None,
+                        help="Target coordinate reference system (default: "
+                             "EPSG:5070 CONUS Albers, EPSG:3338 Alaska Albers "
+                             "for Alaskan fires)")
     parser.add_argument("--output_dir", "-o", type=str, default="output",
                         help="Output directory")
     parser.add_argument("--interpolation", "-t", type=int, default=0,
@@ -119,10 +121,11 @@ def main() -> None:
 
     # Fail fast on an unusable target CRS, before any network resolution: the
     # grid is built in metres, so a geographic or non-metric CRS cannot work.
-    try:
-        validate_projected_crs(args.crs)
-    except ValueError as exc:
-        parser.error(str(exc))
+    if args.crs is not None:
+        try:
+            validate_projected_crs(args.crs)
+        except ValueError as exc:
+            parser.error(str(exc))
 
     only_features = (
         [f.strip() for f in args.only.split(",") if f.strip()] if args.only else None

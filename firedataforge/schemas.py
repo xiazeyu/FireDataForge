@@ -201,7 +201,8 @@ class ProcessingArgs:
             perimeter; ``"bbox"`` uses the legacy lon/lat envelope, whose
             axis-aligned extent in the target CRS is inflated by the grid
             convergence. Events without perimeter geometry always use ``"bbox"``.
-        crs: Target coordinate reference system.
+        crs: Target coordinate reference system; ``None`` = per-fire default
+            (EPSG:5070, or EPSG:3338 in Alaska).
         output_dir: Output directory for saved data.
         interpolation: Number of intermediate frames to interpolate.
         cache_dir: Root directory for all on-the-fly downloads. Each source
@@ -216,7 +217,7 @@ class ProcessingArgs:
     resolution: int = 30
     buffer: int = 600
     aoi_mode: str = "tight"
-    crs: str = "EPSG:5070"
+    crs: Optional[str] = None
     output_dir: str = "output"
     interpolation: int = 0
     cache_dir: str = "cache"

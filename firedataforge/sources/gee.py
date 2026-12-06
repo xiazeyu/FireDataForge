@@ -213,28 +213,92 @@ def download_gee_task(
 # Data Download Functions
 # =============================================================================
 
+# USGS 3DEP DEMs, finest first. The 1 m lidar DEM has gaps (none of Alaska's
+# fires, patches elsewhere); the 10 m DEM covers the US seamlessly and fills them.
+DEM_SOURCES: tuple[tuple[str, int], ...] = (
+    ("USGS/3DEP/1m", 1),
+    ("USGS/3DEP/10m_collection", 10),
+)
+
+
+def _dem_image(task_info: ProcessingTask) -> tuple[ee.Image, dict]:
+    """3DEP elevation over the task ROI: 1 m where it exists, else 10 m.
+
+    Each source is resampled bilinearly from its own grid, then mosaicked with
+    the finest on top; the mosaic's default projection is the finest source's,
+    so derived terrain (hillshade) is computed on that grid.
+
+    Returns:
+        ``(image, info)``: the single-band ``elevation`` image, and
+        ``info`` with ``sources`` (used, finest first), ``coverage`` (fraction
+        of the ROI each source has data for) and ``native_resolution`` (m, of
+        the finest source used).
+
+    Raises:
+        ValueError: If no 3DEP DEM covers the ROI.
+    """
+    _ensure_ee_initialized()
+    roi = ee.Geometry.Rectangle(task_info.bounds, task_info.crs, False)
+    collections = [ee.ImageCollection(path).filterBounds(roi) for path, _ in DEM_SOURCES]
+    sizes = ee.List([c.size() for c in collections]).getInfo()
+    used = [(path, res, c) for (path, res), c, n in zip(DEM_SOURCES, collections, sizes) if n]
+    if not used:
+        raise ValueError(
+            f"No USGS 3DEP DEM ({', '.join(p for p, _ in DEM_SOURCES)}) covers "
+            f"the ROI. Bounds: {task_info.bounds}")
+
+    images = []
+    for _, _, collection in used:
+        native_proj = collection.first().select('elevation').projection()
+        images.append(collection.mosaic().select('elevation')
+                      .setDefaultProjection(native_proj).resample('bilinear'))
+    finest_proj = used[0][2].first().select('elevation').projection()
+    # ImageCollection.mosaic() puts the last image on top: coarsest first.
+    dem = ee.ImageCollection(images[::-1]).mosaic().rename('elevation') \
+        .setDefaultProjection(finest_proj)
+
+    masks = ee.Image.cat([img.mask().gt(0).rename(f"s{i}") for i, img in enumerate(images)])
+    fractions = masks.reduceRegion(
+        reducer=ee.Reducer.mean(), geometry=roi, scale=max(task_info.resolution, 30),
+        maxPixels=int(1e10), bestEffort=True).getInfo() or {}
+    coverage = {path: round(float(fractions.get(f"s{i}") or 0.0), 4)
+                for i, (path, _, _) in enumerate(used)}
+    if len(used) > 1 or used[0][0] != DEM_SOURCES[0][0]:
+        log.info(f"3DEP coverage of {task_info.event_id}: {coverage}")
+    return dem, {
+        'sources': [path for path, _, _ in used],
+        'coverage': coverage,
+        'native_resolution': used[0][1],
+    }
+
+
+def _dem_source_label(info: dict) -> str:
+    """Human-readable DEM provenance for a layer's ``source``."""
+    first, *rest = info['sources']
+    return first + (f" (gaps filled from {', '.join(rest)})" if rest else "")
+
+
 def download_usgs(task_info: ProcessingTask) -> DataLayer:
-    """Download USGS 3DEP 1m elevation data.
-    
+    """Download USGS 3DEP elevation: 1 m lidar, gaps filled from 3DEP 10 m.
+
     Args:
         task_info: Task configuration with bounds and resolution.
-    
+
     Returns:
-        DataLayer containing elevation in meters (int16).
+        DataLayer containing elevation in meters (int16). ``note`` records the
+        DEMs used and the fraction of the ROI each covers (:func:`_dem_image`).
     """
     log.info(f"Downloading USGS data for event_id: {task_info.event_id}")
-    data = download_gee_task(
-        task_info,
-        dataset_name="elevation",
-        band="elevation",
-        imagecollection="USGS/3DEP/1m",
-        resample='bilinear',
-    )
-    return replace(
-        data,
-        data=[np.around(data.data[0]).astype(np.int16)],
-        native_resolution=1,
+    dem, info = _dem_image(task_info)
+    data_array = _download_processed_image(dem, task_info, 'elevation')
+    return DataLayer(
+        name="elevation",
+        data=[np.around(data_array).astype(np.int16)],
+        timestamps=[task_info.t_start],
+        source=f"Google Earth Engine: {_dem_source_label(info)}",
+        native_resolution=info['native_resolution'],
         unit="m",
+        note={'dem_sources': info['sources'], 'dem_coverage': info['coverage']},
     )
 
 
@@ -681,10 +745,9 @@ def download_terrain_rgb(task_info: ProcessingTask) -> DataLayer:
 
     roi = ee.Geometry.Rectangle(task_info.bounds, task_info.crs, False)
 
-    collection = ee.ImageCollection("USGS/3DEP/1m").filterBounds(roi)
-    native_proj = collection.first().select('elevation').projection()
-    elevation = collection.mosaic().select('elevation').setDefaultProjection(native_proj)
-    native_res = 1
+    # Same DEM as the elevation layer (3DEP 1 m, gaps filled from 10 m).
+    elevation, dem_info = _dem_image(task_info)
+    native_res = dem_info['native_resolution']
 
     # Compute local elevation stretch so the palette uses the full dynamic
     # range visible in the scene, not the global one.
@@ -736,7 +799,7 @@ def download_terrain_rgb(task_info: ProcessingTask) -> DataLayer:
         name="terrain_rgb",
         data=[rgb_array],
         timestamps=[task_info.t_start],
-        source="Computed from USGS 3DEP via Google Earth Engine",
+        source=f"Computed from {_dem_source_label(dem_info)} via Google Earth Engine",
         native_resolution=native_res,
         unit="RGB (0-255)",
         note={
@@ -744,6 +807,8 @@ def download_terrain_rgb(task_info: ProcessingTask) -> DataLayer:
                 'Colored shaded-relief (hypsometric tint × hillshade), '
                 'Google-Maps terrain style'
             ),
+            'dem_sources': dem_info['sources'],
+            'dem_coverage': dem_info['coverage'],
             'elevation_stretch_m': [float(emin), float(emax)],
             'hillshade_azimuth_deg': 315,
             'hillshade_elevation_deg': 45,

@@ -541,6 +541,32 @@ def get_fire_info(
     )
 
 
+# Default target CRSs: Albers equal-area tuned to each region. EPSG:5070 is
+# defined for the conterminous US; in Alaska it shears shapes badly, so Alaskan
+# fires get the Alaska Albers instead (``--crs`` overrides both).
+DEFAULT_CRS = "EPSG:5070"   # NAD83 / Conus Albers
+ALASKA_CRS = "EPSG:3338"    # NAD83 / Alaska Albers
+
+
+def _in_area_of_use(crs: str, lon: float, lat: float) -> bool:
+    """Whether ``lon``/``lat`` lies in ``crs``'s area of use (antimeridian-aware)."""
+    from pyproj import CRS
+
+    west, south, east, north = CRS.from_user_input(crs).area_of_use.bounds
+    in_lon = west <= lon <= east if west <= east else (lon >= west or lon <= east)
+    return in_lon and south <= lat <= north
+
+
+def default_crs_for(bounds: tuple[float, float, float, float]) -> str:
+    """Default target CRS for a fire with lon/lat ``bounds``.
+
+    :data:`ALASKA_CRS` when the fire's centre is in Alaska, else
+    :data:`DEFAULT_CRS`.
+    """
+    lon, lat = (bounds[0] + bounds[2]) / 2.0, (bounds[1] + bounds[3]) / 2.0
+    return ALASKA_CRS if _in_area_of_use(ALASKA_CRS, lon, lat) else DEFAULT_CRS
+
+
 def validate_projected_crs(crs: str) -> None:
     """Raise ``ValueError`` unless ``crs`` is a projected, metre-based CRS.
 
@@ -567,8 +593,8 @@ def validate_projected_crs(crs: str) -> None:
     except CRSError as exc:
         raise ValueError(f"Unrecognized target CRS {crs!r}: {exc}") from exc
 
-    hint = ("Use a projected, metre-based CRS -- the default EPSG:5070 "
-            "(CONUS Albers), a UTM zone, or similar.")
+    hint = ("Use a projected, metre-based CRS -- the defaults EPSG:5070 "
+            "(CONUS Albers) / EPSG:3338 (Alaska Albers), a UTM zone, or similar.")
     if not crs_obj.is_projected:
         kind = "geographic (degree-based)" if crs_obj.is_geographic else "not projected"
         raise ValueError(
@@ -590,7 +616,7 @@ def get_task_info(
     fire_info: FireEvent,
     resolution: int = 30,
     buffer: int = 600,
-    crs: str = "EPSG:5070",
+    crs: Optional[str] = None,
     cache_dir: str = CACHE_DIR,
     aoi_mode: str = "tight",
 ) -> ProcessingTask:
@@ -607,7 +633,8 @@ def get_task_info(
         fire_info: Fire event information.
         resolution: Target spatial resolution in meters.
         buffer: Margin in meters to clear around the fire's extent.
-        crs: Target coordinate reference system.
+        crs: Target coordinate reference system; ``None`` picks the
+            regional default (:func:`default_crs_for`).
         cache_dir: Cache root for an on-demand FEDS GeoPackage fetch (under its
             fixed ``FEDS25MTBS`` subfolder) used to flag whether ``t_end`` is an
             estimate.
@@ -620,6 +647,8 @@ def get_task_info(
         ValueError: If ``crs`` is not a projected, metre-based CRS (see
             :func:`validate_projected_crs`), or ``aoi_mode`` is not a known mode.
     """
+    if crs is None:
+        crs = default_crs_for(fire_info.bounds)
     validate_projected_crs(crs)
     if aoi_mode not in ("tight", "bbox"):
         raise ValueError(

@@ -21,7 +21,7 @@ If you use FireDataForge, please cite it — see [Citation](#citation).
 | FEDS-MTBS | Fire perimeter polygons and active firelines tracked from clusters of satellite active-fire detections | 375 m | 12-hourly | `burn_perimeter`, `fireline` |
 | VIIRS Active Fire | Fire Radiative Power (MW) reported at detected hotspot pixels, split by day vs. night overpass | 375 m | ~2 overpasses/day | `frp_daytime`, `frp_nighttime` |
 | FEDS × VIIRS Active Fire *(derived)* | Maximum FRP from nearby hotspots painted onto each FEDS fireline segment | 375 m | 12-hourly | `fireline_max_frp` |
-| 3DEP | Bare-earth elevation, plus a colored hill-shade RGB visualization derived from it | 1 m | Static | `elevation`, `terrain_rgb` |
+| 3DEP | Bare-earth elevation, plus a colored hill-shade RGB visualization derived from it (1 m lidar; all of Alaska filled from the 10 m DEM) | 1 m / 10 m | Static | `elevation`, `terrain_rgb` |
 | LANDFIRE | Canopy fuel layers: canopy bulk density and percent canopy cover | 30 m | Static | `canopy_bulk_density`, `canopy_cover` |
 | NIFC IFPH (recent burns) | Most-recent burn year per pixel, rasterized from NIFC InteragencyFirePerimeterHistory perimeters that intersect the AOI in the prior N years (default 5; same-year fires only included if contained before the current event's `t_start`) | task grid (default 30 m) | Updated ~monthly | `recent_burn` |
 | HRRR | Near-surface weather forecast fields: 2 m relative humidity and 10 m wind components (CONUS HRRR; HRRR-Alaska for Alaskan fires) | 3 km | Hourly (Alaska: every 3 h) | `r2`, `u10`, `v10` |
@@ -213,7 +213,7 @@ python main.py --batch events.txt [options]
 | `-r, --resolution` | Spatial resolution (meters) | 30 |
 | `-b, --buffer` | Margin around the fire's extent (meters) | 600 |
 | `--aoi-mode` | AOI extent: `tight` (the fire's true projected perimeter) or `bbox` (legacy lon/lat envelope) | tight |
-| `-c, --crs` | Target coordinate reference system (must be a projected/metric CRS — see note below) | EPSG:5070 |
+| `-c, --crs` | Target coordinate reference system (must be a projected/metric CRS — see note below) | EPSG:5070; EPSG:3338 for Alaskan fires |
 | `-o, --output_dir` | Output directory | output |
 | `-t, --interpolation` | Intermediate frames between timesteps | 0 |
 | `--cache_dir` | Root directory for all on-the-fly downloads (HRRR, FIRMS, FEDS, firepix, WUI, fire list); each caches under its own fixed subfolder | cache |
@@ -230,7 +230,7 @@ python main.py --batch events.txt [options]
 | `fireline_max_frp` | Per-pixel maximum FRP along the fireline |
 | `frp_daytime` | Daytime Fire Radiative Power (NASA FIRMS / FEDS firepix) |
 | `frp_nighttime` | Nighttime Fire Radiative Power (NASA FIRMS / FEDS firepix) |
-| `elevation` | USGS 3DEP elevation |
+| `elevation` | USGS 3DEP elevation (1 m, gaps filled from 10 m) |
 | `canopy_bulk_density`, `canopy_cover` | LANDFIRE canopy fuel layers (alias: `landfire`) |
 | `recent_burn` | Most-recent burn year per pixel from NIFC InteragencyFirePerimeterHistory (default 5-yr lookback; lookback recorded in the layer's `note`) |
 | `building_height` | Global Building Atlas heights |
@@ -252,6 +252,10 @@ Each name above is an output file stem. The convenience aliases `landfire` and
 > supported** and is **rejected up front** with a clear error, since meter-valued
 > settings applied in degrees would produce a nonsensical grid. Use a projected,
 > meter-based CRS: the default `EPSG:5070` (CONUS Albers), a UTM zone, or similar.
+> Without `--crs`, each fire gets its regional default: `EPSG:5070`, or
+> `EPSG:3338` (Alaska Albers) for a fire in Alaska, where CONUS Albers distorts
+> shapes badly; an explicit `--crs` applies to every event. A `--only` rerun
+> refuses to add layers to a directory whose existing outputs are on another grid.
 
 > **Why `--aoi-mode tight` is the default.** A fire's lon/lat bounding box is a
 > *rotated quadrilateral* once projected, so taking its axis-aligned extent in the target CRS
@@ -1123,7 +1127,7 @@ Engine layers are accessed through Google Earth Engine
 | `burn_perimeter`, `fireline`, `fireline_max_frp` | FEDS — Chen et al. 2022, *Sci. Data*, [doi:10.1038/s41597-022-01343-0](https://doi.org/10.1038/s41597-022-01343-0) | FEDS-MTBS extension (2012–2024), Zenodo [doi:10.5281/zenodo.20187962](https://doi.org/10.5281/zenodo.20187962); FEDS *Sci. Data* DOI is the algorithm reference |
 | `frp_daytime`, `frp_nighttime` | NASA FIRMS — Davies et al. 2009, [doi:10.1109/TGRS.2008.2002076](https://doi.org/10.1109/TGRS.2008.2002076); VIIRS 375 m product, Schroeder et al. 2014, [doi:10.1016/j.rse.2013.12.008](https://doi.org/10.1016/j.rse.2013.12.008) | VIIRS S-NPP + NOAA-20, Collection 2; FIRMS Area API |
 | *(event keys / MTBS constraint)* | MTBS — Eidenshink et al. 2007, [doi:10.4996/fireecology.0301003](https://doi.org/10.4996/fireecology.0301003) | mtbs.gov burn records |
-| `elevation`, `terrain_rgb` | USGS 3DEP — U.S. Geological Survey 2015 | GEE `USGS/3DEP/1m` |
+| `elevation`, `terrain_rgb` | USGS 3DEP — U.S. Geological Survey 2015 | GEE `USGS/3DEP/1m`, gaps filled from `USGS/3DEP/10m_collection` (sources and per-source coverage in the layer's `note`) |
 | `canopy_bulk_density`, `canopy_cover` | LANDFIRE 2.4.0 — USGS/USDA 2025 | GEE `projects/sat-io/open-datasets/landfire/FUEL/{CBD,CC}` |
 | `recent_burn` | NIFC InteragencyFirePerimeterHistory *(no DOI)* | ArcGIS FeatureServer `services3.arcgis.com/T4QMspbfLg3qTGWY` |
 | `r2`, `u10`, `v10` | NOAA HRRR — Dowell et al. 2022, [doi:10.1175/WAF-D-21-0151.1](https://doi.org/10.1175/WAF-D-21-0151.1); retrieved via Herbie, Blaylock 2026, [doi:10.5281/zenodo.18902673](https://doi.org/10.5281/zenodo.18902673) | HRRR v4, AWS NODD archive |
