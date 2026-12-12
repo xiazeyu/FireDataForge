@@ -20,15 +20,15 @@ If you use FireDataForge, please cite it — see [Citation](#citation).
 |---------|-------------|--------------------|---------------------|-----------------|
 | FEDS-MTBS | Fire perimeter polygons and active firelines tracked from clusters of satellite active-fire detections | 375 m | 12-hourly | `burn_perimeter`, `fireline` |
 | VIIRS Active Fire | Fire Radiative Power (MW) reported at detected hotspot pixels, split by day vs. night overpass | 375 m | ~2 overpasses/day | `frp_daytime`, `frp_nighttime` |
-| FEDS × VIIRS Active Fire *(derived)* | Maximum FRP from nearby hotspots painted onto each FEDS fireline segment | 375 m | 12-hourly | `fireline_max_frp` |
+| FEDS × VIIRS Active Fire *(derived)* | Maximum FRP from nearby hotspots of the same overpass (day or night) painted onto each FEDS fireline segment | 375 m | 12-hourly | `fireline_max_frp` |
 | 3DEP | Bare-earth elevation, plus a colored hill-shade RGB visualization derived from it (1 m lidar; all of Alaska filled from the 10 m DEM) | 1 m / 10 m | Static | `elevation`, `terrain_rgb` |
-| LANDFIRE | Canopy fuel layers: canopy bulk density and percent canopy cover | 30 m | Static | `canopy_bulk_density`, `canopy_cover` |
+| LANDFIRE | Canopy fuel layers: canopy bulk density and percent canopy cover, from the newest version older than the fire ([details](#landfire-version)) | 30 m | Static (LF2016 / 2023 / 2024 / 2025) | `canopy_bulk_density`, `canopy_cover` |
 | NIFC IFPH (recent burns) | Most-recent burn year per pixel, rasterized from NIFC InteragencyFirePerimeterHistory perimeters that intersect the AOI in the prior N years (default 5; same-year fires only included if contained before the current event's `t_start`) | task grid (default 30 m) | Updated ~monthly | `recent_burn` |
 | HRRR | Near-surface weather forecast fields: 2 m relative humidity and 10 m wind components (CONUS HRRR; HRRR-Alaska for Alaskan fires) | 3 km | Hourly (Alaska: every 3 h) | `r2`, `u10`, `v10` |
 | Global Building Atlas | Per-building height estimates rasterized to a regular grid | 3 m | Static | `building_height` |
 | WorldCover | Global land cover classification (11 classes) | 10 m | Static | `landcover` |
 | Global LAI | Leaf Area Index retrieved from Sentinel-2 surface reflectance | 10 m | Single global snapshot | `lai` |
-| Sentinel-2 Cloudless Mosaic | Cloud-free RGB composite built from Sentinel-2 surface-reflectance scenes | 10 m | Annual composite | `sentinel2_rgb` |
+| Sentinel-2 Cloudless Mosaic | Pre-fire RGB composite: per-pixel median of clear, snow-free Sentinel-2 surface reflectance from the 180 days before ignition, gaps filled from the 365 days before ignition | 10 m | One pre-fire composite | `sentinel2_rgb` |
 | Global WUI | Wildland–Urban Interface classes from a buildings × wildland-vegetation overlay | 10 m | Static | `wui` |
 
 ## Installation
@@ -75,10 +75,10 @@ precedence, so you can override per-run, e.g. `FIRMS_MAP_KEY=... python main.py 
 
 | Credential / dependency | Stored as | Unlocks | If unavailable |
 |------------|-----------|---------|------------|
-| Earth Engine auth + project | `earthengine` creds + project from `earthengine set_project` (optional `EARTHENGINE_PROJECT` override in `.env`) | `elevation`, `terrain_rgb`, `canopy_bulk_density`, `canopy_cover`, `building_height`, `landcover`, `lai`, `sentinel2_rgb` | those layers are **skipped**; all others still run |
+| Earth Engine auth + project | `earthengine` creds + project from `earthengine set_project` (optional `EARTHENGINE_PROJECT` override in `.env`) | `elevation`, `terrain_rgb`, `building_height`, `landcover`, `lai`, `sentinel2_rgb` | those layers are **skipped**; all others still run |
 | NASA FIRMS MAP_KEY | `FIRMS_MAP_KEY` | `frp_daytime`, `frp_nighttime` for any year (streamed from the FIRMS Area API) | pre-2025 events fall back to the bundled FEDS firepix archive; otherwise FRP is skipped |
 | FEDS-MTBS archive (Zenodo) | optional full archive under `datasets/FEDS25MTBS/` | `burn_perimeter`, `fireline`, `fireline_max_frp`, perimeter-masked FRP, and the tightest fire window | auto-streamed per fire from [Zenodo](https://doi.org/10.5281/zenodo.20187962) into `cache/` at run time; set `FIREDATAFORGE_LAZY_FETCH=0` to disable, then those layers skip and FRP comes from FIRMS unmasked |
-| *(none)* | — | `wui`, `recent_burn`, `hrrr` | no credential needed; fetched from public services at run time (skipped fail-soft if a service is unreachable; `hrrr` only covers events on/after 2014-09-30, in Alaska on/after 2018-09-17) |
+| *(none)* | — | `canopy_bulk_density`, `canopy_cover`, `wui`, `recent_burn`, `hrrr` | no credential needed; fetched from public services at run time (skipped fail-soft if a service is unreachable; `hrrr` only covers events on/after 2014-09-30, in Alaska on/after 2018-09-17) |
 
 The pipeline is **fail-soft**: a missing dependency, an unauthenticated service, or
 a server under maintenance only disables the layers that need it — every other layer
@@ -227,16 +227,16 @@ python main.py --batch events.txt [options]
 |---------|-------------|
 | `burn_perimeter` | Fire perimeter time series from FEDS |
 | `fireline` | Active fireline derived from consecutive perimeter differences |
-| `fireline_max_frp` | Per-pixel maximum FRP along the fireline |
+| `fireline_max_frp` | Maximum FRP along each fireline segment, from the frame's own day or night overpass |
 | `frp_daytime` | Daytime Fire Radiative Power (NASA FIRMS / FEDS firepix) |
 | `frp_nighttime` | Nighttime Fire Radiative Power (NASA FIRMS / FEDS firepix) |
 | `elevation` | USGS 3DEP elevation (1 m, gaps filled from 10 m) |
-| `canopy_bulk_density`, `canopy_cover` | LANDFIRE canopy fuel layers (alias: `landfire`) |
+| `canopy_bulk_density`, `canopy_cover` | Pre-fire LANDFIRE canopy fuel layers (alias: `landfire`) |
 | `recent_burn` | Most-recent burn year per pixel from NIFC InteragencyFirePerimeterHistory (default 5-yr lookback; lookback recorded in the layer's `note`) |
 | `building_height` | Global Building Atlas heights |
 | `landcover` | ESA WorldCover classification |
 | `lai` | Leaf Area Index |
-| `sentinel2_rgb` | Sentinel-2 cloudless RGB mosaic |
+| `sentinel2_rgb` | Pre-fire Sentinel-2 cloudless RGB mosaic |
 | `terrain_rgb` | Colored shaded-relief terrain (Google-Maps style, RGB) |
 | `wui` | Wildland-Urban Interface classification |
 | `r2`, `u10`, `v10` | HRRR weather: relative humidity + 10 m wind components (alias: `hrrr`) |
@@ -637,7 +637,8 @@ firedataforge/
     ├── mtbs.py          MTBS Event-ID → metadata
     ├── feds.py          perimeter / fireline / fireline_max_frp
     ├── frp.py           VIIRS FRP (FIRMS / firepix)
-    ├── gee.py           Earth Engine layers (3DEP, LANDFIRE, GBA, WorldCover, LAI, S2, terrain)
+    ├── gee.py           Earth Engine layers (3DEP, GBA, WorldCover, LAI, S2, terrain)
+    ├── landfire.py      LANDFIRE canopy fuels, newest pre-fire version
     ├── weather.py       HRRR
     ├── wui.py           Global WUI
     └── nifc.py          recent burns
@@ -661,7 +662,7 @@ thin minority features such as narrow WUI strips).
 | RGB visualization | `sentinel2_rgb`, `terrain_rgb` | Nearest / bilinear | Display layers; resampling is cosmetic, not analytic. |
 | Vector polygon | `burn_perimeter`, `fireline` | Rasterization (`all_touched`) | Any pixel the polygon touches is burned in, so thin firelines survive at coarse grids. |
 | Vector polygon (weighted) | `building_height` | Area-weighted mean | Larger building footprints contribute proportionally more to a pixel's mean height. |
-| Point mass | `frp_daytime`, `frp_nighttime` | Mass-preserving Gaussian splat (below) | Conserves total radiative power across the regrid. |
+| Point mass | `frp_daytime`, `frp_nighttime` | Mass-preserving Gaussian splat inside the perimeter (below) | Conserves total radiative power across the regrid. |
 | Point max | `fireline_max_frp` | Per-segment nearby max | Keeps the observed peak FRP (MW) intensity rather than a spread share. |
 
 > **Choosing the target resolution.** A fine target grid does not create
@@ -699,6 +700,18 @@ For a detection with value `F` at grid position `(pₓ, p_y)` (pixel units):
   detection's FRP (≪ the observed MW), not the observed value itself.
   Normalizing over the in-grid weights alone would instead rescale a clipped
   footprint back up to `F`, piling the off-grid mass onto the boundary pixels.
+- **Perimeter.** When the fire has a FEDS perimeter, weights outside it are set to
+  zero *before* normalizing, so each detection's full `F` lands inside the
+  perimeter. Masking after the splat would lose the share that spills over the edge:
+  1–2 % on large fires, 13 % for the median of 42 sampled CONUS fires, up to 57 %
+  for fires with only a few detections. A detection more than half a VIIRS pixel (187.5 m) outside the
+  perimeter is another heat source and is dropped.
+- **Satellites.** FRP is a power, and S-NPP and NOAA-20 observe the same fire about
+  50 minutes apart, so FIRMS detections are averaged over the satellites that saw
+  the fire in each half-day, not added (which would double it). This matches the
+  S-NPP-only firepix archive used for pre-2025 fires. Where consecutive orbits of
+  *one* satellite overlap — mostly at high latitudes — a half-day still sums two or
+  more looks; firepix carries no acquisition time to separate them.
 
 The `validation/` suite re-splats each event's detections and reports both the
 loss against the summed point FRP and the error against the expected in-grid mass;
@@ -722,7 +735,7 @@ value**; the sentinel follows the data *type*, so check this table (and each lay
 
 | Layer(s) | dtype | "No data / absent" value |
 |----------|-------|--------------------------|
-| `elevation`, `canopy_bulk_density`, `canopy_cover` (int16), `lai`, `building_height` (float) | int16 / float | `0` — Earth Engine masks (out-of-coverage, water) are filled with `0` (`unmask(0)`); these layers carry **no NaN**, so where the distinction matters treat `0` as "no data" rather than a measured zero |
+| `elevation`, `canopy_bulk_density`, `canopy_cover` (int16), `lai`, `building_height` (float) | int16 / float | `0` — unmapped cells (out-of-coverage, water) are filled with `0`; these layers carry **no NaN**, so where the distinction matters treat `0` as "no data" rather than a measured zero (the LANDFIRE layers record their mapped fraction as `coverage` in `note`) |
 | `landcover`, `wui` | int | `0` — outside the source's coverage; defined classes are ≥ 10 (WorldCover) / 1–8 (WUI) |
 | `recent_burn` | float | `NaN` = pixel never burned in the lookback window (stated explicitly in the layer `unit`) |
 | `frp_daytime`, `frp_nighttime`, `fireline_max_frp` | float | `0` = no active-fire detection at/near the pixel (FRP is a conserved *share* of MW, so `0` means "no fire", not "missing") |
@@ -999,9 +1012,11 @@ layer metadata). The FIRMS Area API archive (S-NPP) covers the full FEDS period.
 - **Sources queried**: VIIRS S-NPP and NOAA-20, each with `*_SP` (standard processing / archive) and `*_NRT` (near real-time)
 - **Resolution**: 375 m
 
-Both VIIRS platforms are queried and merged because a single platform can have
+Both VIIRS platforms are queried because a single platform can have
 gaps — e.g. S-NPP VIIRS had a multi-day outage during the July 2024 Park Fire
-(zero detections on its peak days) that NOAA-20 captured in full.
+(zero detections on its peak days) that NOAA-20 captured in full. Their FRP is
+averaged, not added (see
+[the splat section](#mass-preserving-gaussian-splat-viirs-frp)).
 
 ### Streaming (default, recommended)
 
@@ -1022,6 +1037,31 @@ These large files are only required for this offline fallback and can be deleted
 once streaming is configured.
 
 </details>
+
+## LANDFIRE version
+
+`LF<year>` includes the disturbances of `<year>`, fires among them, so it shows
+*burned* fuels for any fire of that year or earlier. Each fire therefore gets the
+newest version from before its ignition year, read as a window from the
+[USGS LANDFIRE image service](https://lfps.usgs.gov/arcgis/rest/services) (no
+credentials):
+
+| Ignition year | Version | `pre_fire` in `note` |
+|---------------|---------|----------------------|
+| ≤ 2016 | LF2016 | `false` — no older version is served; the burn may show |
+| 2017–2023 | LF2016 | `true` |
+| 2024 | LF2023 | `true` |
+| 2025 | LF2024 | `true` |
+| ≥ 2026 | LF2025 | `true` |
+
+LF2020 and LF2022 would be closer to 2021–2023 fires, but USGS only offers them as
+~2 GB whole-country archives. For those fires LF2016 misses disturbances since
+2017; `recent_burn` shows where earlier fires burned. LF2016 also stops at the
+Canadian and Mexican borders, so cells across them come from LF2023 and the share
+is recorded as `filled_fraction` in `note`.
+
+`landcover` (2021), `lai` (2020) and `wui` (ca. 2020) exist only as single
+snapshots: for earlier fires they describe the landscape *after* the burn.
 
 ## ESA WorldCover Dataset
 
@@ -1128,13 +1168,13 @@ Engine layers are accessed through Google Earth Engine
 | `frp_daytime`, `frp_nighttime` | NASA FIRMS — Davies et al. 2009, [doi:10.1109/TGRS.2008.2002076](https://doi.org/10.1109/TGRS.2008.2002076); VIIRS 375 m product, Schroeder et al. 2014, [doi:10.1016/j.rse.2013.12.008](https://doi.org/10.1016/j.rse.2013.12.008) | VIIRS S-NPP + NOAA-20, Collection 2; FIRMS Area API |
 | *(event keys / MTBS constraint)* | MTBS — Eidenshink et al. 2007, [doi:10.4996/fireecology.0301003](https://doi.org/10.4996/fireecology.0301003) | mtbs.gov burn records |
 | `elevation`, `terrain_rgb` | USGS 3DEP — U.S. Geological Survey 2015 | GEE `USGS/3DEP/1m`, gaps filled from `USGS/3DEP/10m_collection` (sources and per-source coverage in the layer's `note`) |
-| `canopy_bulk_density`, `canopy_cover` | LANDFIRE 2.4.0 — USGS/USDA 2025 | GEE `projects/sat-io/open-datasets/landfire/FUEL/{CBD,CC}` |
+| `canopy_bulk_density`, `canopy_cover` | LANDFIRE LF2016 / LF2023 / LF2024 / LF2025 — USGS/USDA, [landfire.gov](https://www.landfire.gov/) (version per event in the layer's `note`) | USGS image service `lfps.usgs.gov/arcgis/rest/services/Landfire_LF<year>/LF<year>_{CBD,CC}_{CONUS,AK}` |
 | `recent_burn` | NIFC InteragencyFirePerimeterHistory *(no DOI)* | ArcGIS FeatureServer `services3.arcgis.com/T4QMspbfLg3qTGWY` |
 | `r2`, `u10`, `v10` | NOAA HRRR — Dowell et al. 2022, [doi:10.1175/WAF-D-21-0151.1](https://doi.org/10.1175/WAF-D-21-0151.1); retrieved via Herbie, Blaylock 2026, [doi:10.5281/zenodo.18902673](https://doi.org/10.5281/zenodo.18902673) | HRRR v4, AWS NODD archive |
 | `building_height` | GlobalBuildingAtlas — Zhu et al. 2025, *ESSD*, [doi:10.5194/essd-17-6647-2025](https://doi.org/10.5194/essd-17-6647-2025) | GEE `projects/sat-io/open-datasets/GLOBAL_BUILDING_ATLAS`; dataset [doi:10.14459/2025mp1782307](https://doi.org/10.14459/2025mp1782307) |
 | `landcover` | ESA WorldCover — Zanaga et al. 2022, [doi:10.5281/zenodo.7254221](https://doi.org/10.5281/zenodo.7254221) | GEE `ESA/WorldCover/v200` (2021) |
 | `lai` | Sentinel-2 LAI — Mukherjee & Chakraborty 2026, [doi:10.21203/rs.3.rs-8970245/v1](https://doi.org/10.21203/rs.3.rs-8970245/v1) | GEE `projects/tc-global-urban/assets/LAI_Grid_30deg_*` (2020) |
-| `sentinel2_rgb` | Sentinel-2 — Drusch et al. 2012, [doi:10.1016/j.rse.2011.11.026](https://doi.org/10.1016/j.rse.2011.11.026) | GEE `COPERNICUS/S2_SR_HARMONIZED` |
+| `sentinel2_rgb` | Sentinel-2 — Drusch et al. 2012, [doi:10.1016/j.rse.2011.11.026](https://doi.org/10.1016/j.rse.2011.11.026) | GEE `COPERNICUS/S2_SR_HARMONIZED`, scenes before ignition only |
 | `wui` | Global WUI — Schug et al. 2023, *Nature*, [doi:10.1038/s41586-023-06320-0](https://doi.org/10.1038/s41586-023-06320-0) | SILVIS Lab GlobalWUI (EQUI7, ca. 2020) |
 
 ## Citation
@@ -1173,7 +1213,7 @@ This work is supported by the University of Virginia's Environmental Institute.
 PNNL is operated by DOE by the Battelle Memorial Institute under contract
 DE-AC05-76RL01830.
 
-This product contains modified Copernicus Sentinel data (2017–2025), used to derive the `sentinel2_rgb` surface-reflectance imagery layer.
+This product contains modified Copernicus Sentinel data (2015–2026), used to derive the `sentinel2_rgb` surface-reflectance imagery layer.
 
 ## License
 

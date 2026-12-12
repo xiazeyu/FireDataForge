@@ -2,6 +2,7 @@
 
 import json
 import logging
+import re
 
 import geopandas as gpd
 import numpy as np
@@ -54,6 +55,7 @@ def _query_ifph(base_url: str, where: str, bbox_4326: str) -> list:
             "outSR": "4326",
             "spatialRel": "esriSpatialRelIntersects",
             "outFields": "FIRE_YEAR_INT,INCIDENT,GIS_ACRES,SOURCE,DATE_CUR",
+            "orderByFields": "OBJECTID",
             "f": "geojson",
             "resultOffset": offset,
             "resultRecordCount": page_size,
@@ -65,10 +67,21 @@ def _query_ifph(base_url: str, where: str, bbox_4326: str) -> list:
         try:
             with urllib.request.urlopen(url, timeout=60) as resp:
                 payload = json.loads(resp.read().decode("utf-8"))
-        except (urllib.error.URLError, TimeoutError) as e:
+        except (urllib.error.URLError, TimeoutError, ValueError) as e:
             raise RuntimeError(f"NIFC IFPH query failed: {e}") from e
 
-        page = payload.get("features", []) or []
+        if not isinstance(payload, dict):
+            raise RuntimeError(
+                f"NIFC IFPH returned unexpected JSON payload type: {type(payload).__name__}"
+            )
+        if "error" in payload:
+            raise RuntimeError(f"NIFC IFPH service error: {payload['error']}")
+        if "features" not in payload or not isinstance(payload["features"], list):
+            raise RuntimeError(
+                f"NIFC IFPH response missing 'features' list (keys={sorted(payload.keys())})"
+            )
+
+        page = payload["features"]
         feats.extend(page)
         # GeoJSON nests the flag under "properties" (f=json puts it top-level).
         truncated = bool((payload.get("properties") or {}).get("exceededTransferLimit"))
@@ -129,21 +142,20 @@ def download_nifc_perimeters(
     tstart_yyyymmdd = task_info.t_start.strftime("%Y%m%d")
     layer_name = "recent_burn"
 
-    # AOI bbox in EPSG:4326 (NIFC service expects WGS84).
+    # AOI bbox in EPSG:4326 (NIFC service expects WGS84; densified edges).
     transformer = Transformer.from_crs(task_info.crs, "EPSG:4326", always_xy=True)
-    minx, miny, maxx, maxy = task_info.bounds
-    lons, lats = transformer.transform(
-        [minx, maxx, minx, maxx],
-        [miny, miny, maxy, maxy],
+    min_lon, min_lat, max_lon, max_lat = transformer.transform_bounds(
+        *task_info.bounds, densify_pts=21
     )
-    bbox_4326 = f"{min(lons)},{min(lats)},{max(lons)},{max(lats)}"
+    bbox_4326 = f"{min_lon},{min_lat},{max_lon},{max_lat}"
 
-    # Prior-year fires unconditionally; same-year fires only if contained
-    # before this event's t_start (so we don't lump in concurrent fires).
+    # Prior-year fires unconditionally; same-year fires only if DATE_CUR is a
+    # valid same-year YYYYMMDD string strictly before this event's t_start.
+    year_start_yyyymmdd = f"{year}0101"
     where = (
         f"(FIRE_YEAR_INT >= {year_min} AND FIRE_YEAR_INT < {year}) OR "
         f"(FIRE_YEAR_INT = {year} AND DATE_CUR IS NOT NULL "
-        f"AND DATE_CUR < '{tstart_yyyymmdd}')"
+        f"AND DATE_CUR >= '{year_start_yyyymmdd}' AND DATE_CUR < '{tstart_yyyymmdd}')"
     )
     urls = [NIFC_IFPH_URL]
     if year >= 2020 and year_min <= 2029:
@@ -188,15 +200,25 @@ def download_nifc_perimeters(
         if geom is None or yr_val is None:
             continue
         try:
+            yr_int = int(yr_val)
+            if yr_int == year:
+                raw_dc = str(props.get("DATE_CUR") or "").strip()
+                if not re.fullmatch(r"\d{8}", raw_dc) or not (
+                    year_start_yyyymmdd <= raw_dc < tstart_yyyymmdd
+                ):
+                    log.debug(
+                        f"Skipping same-year NIFC feature with invalid/out-of-range DATE_CUR={raw_dc!r}"
+                    )
+                    continue
             records.append({
                 "geometry": shape(geom),
-                "FIRE_YEAR_INT": int(yr_val),
+                "FIRE_YEAR_INT": yr_int,
                 "INCIDENT": (props.get("INCIDENT") or "").strip(),
                 "DATE_CUR": props.get("DATE_CUR"),
                 "GIS_ACRES": props.get("GIS_ACRES"),
             })
         except Exception as e:
-            log.warning(f"Skipping NIFC feature with bad geometry: {e}")
+            log.warning(f"Skipping NIFC feature with bad geometry/attributes: {e}")
 
     incidents_summary: dict[int, list[str]] = {}
     if records:

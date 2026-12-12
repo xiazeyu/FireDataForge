@@ -37,7 +37,21 @@ def layer(name):
 
 
 elevation = layer("elevation")
-H, W = elevation.shape
+if elevation is not None:
+    H, W = elevation.shape
+else:
+    coords_path = fdf.resolve_path(os.path.join(EVENT, f"coordinates{fdf.DATA_EXT}"))
+    if not os.path.exists(coords_path):
+        raise SystemExit(
+            f"Event directory {EVENT!r} has neither elevation nor coordinates layers "
+            "(it may have been excluded or not generated yet)."
+        )
+    georef = fdf.load_numpy(coords_path).georeference
+    if georef is None:
+        raise SystemExit(f"Event directory {EVENT!r} coordinates layer has no georeference.")
+    H, W = georef.shape
+    print("Note: elevation.npz absent (e.g. Earth Engine not configured); using flat terrain.")
+    elevation = np.zeros((H, W), dtype=float)
 
 # Fuel: canopy cover (%) -> 0..1, with a floor so sparse ground still carries fire.
 canopy = layer("canopy_cover")
@@ -83,7 +97,14 @@ for _ in range(STEPS):
     for dy, dx in NEIGHBORS:
         wind_push = max(1 + 0.7 * (dy * wind[0] + dx * wind[1]), 0)  # downwind favoured
         slope_push = np.clip(1 + 0.04 * (dy * grad_row + dx * grad_col), 0, None)  # uphill favoured
-        from_burning = np.roll(np.roll(burning, dy, 0), dx, 1)
+        # Shift burning cells with non-periodic (zero-padded) boundaries so fire
+        # never wraps from one edge of the domain to the opposite side.
+        from_burning = np.zeros((H, W), dtype=bool)
+        src_r = slice(max(0, -dy), H - max(0, dy))
+        dst_r = slice(max(0, dy), H - max(0, -dy))
+        src_c = slice(max(0, -dx), W - max(0, dx))
+        dst_c = slice(max(0, dx), W - max(0, -dx))
+        from_burning[dst_r, dst_c] = burning[src_r, src_c]
         prob = np.maximum(prob, from_burning * BASE * flammability * wind_push * slope_push)
     ignite = (state == 0) & (rng.random((H, W)) < prob)
     life[burning] -= 1

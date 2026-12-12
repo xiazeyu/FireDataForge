@@ -26,10 +26,11 @@ OUT = os.path.join(ROOT, "benchmark", "out")
 RESULTS = os.path.join(ROOT, "benchmark", "results.jsonl")
 LOGDIR = os.path.join(ROOT, "benchmark", "logs")
 
-# All software-fetched data (HRRR GRIB, GlobalWUI tiles, FIRMS slices, MTBS
-# fire-list, any range-fetched fires) lives under cache/; wipe it for a cold run.
-# The user-managed datasets/ bucket (e.g. datasets/FEDS25MTBS) is kept.
-CACHES = [os.path.join(ROOT, "cache")]
+# Dedicated benchmark cache directory passed explicitly via --cache_dir so
+# cold runs never touch a user's customized FIREDATAFORGE_CACHE and always
+# start truly cold.
+BENCH_CACHE = os.path.join(ROOT, "benchmark", "_cache")
+CACHES = [BENCH_CACHE]
 
 COLD_REPS = 3
 WARM_REPS = 3
@@ -50,7 +51,7 @@ def run_event(event, regime, rep):
     log = os.path.join(LOGDIR, f"{event}_{regime}_{rep}.log")
     # Re-use the interpreter that launched this script.
     cmd = [sys.executable, os.path.join(ROOT, "main.py"),
-           event, "-o", out_dir, "--workers", "1"]
+           event, "-o", out_dir, "--cache_dir", BENCH_CACHE, "--workers", "1"]
     t0 = time.perf_counter()
     with open(log, "w") as fh:
         rc = subprocess.run(cmd, cwd=ROOT, stdout=fh, stderr=subprocess.STDOUT).returncode
@@ -63,11 +64,15 @@ def run_event(event, regime, rep):
         s = json.load(open(summ_path))
         lyr = s.get("layers", {})
         rec.update({
+            "status": s.get("status"),
+            "reason": s.get("reason"),
+            "error": s.get("error"),
             "shape": s.get("shape"),
             "resolution_m": s.get("resolution_m"),
             "perimeter_frames": (lyr.get("burn_perimeter") or {}).get("n_frames"),
             "hrrr_frames": (lyr.get("hrrr") or {}).get("n_frames"),
             "counts": s.get("counts"),
+            "layers": {k: v.get("status") for k, v in lyr.items()},
             "t_start": s.get("t_start"),
             "t_end": s.get("t_end"),
         })

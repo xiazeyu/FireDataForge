@@ -2,11 +2,12 @@
 
 import argparse
 import logging
+import os
 
 from firedataforge.config import (
     ensure_setup, is_first_run, is_interactive, load_env, run_setup_wizard,
 )
-from firedataforge.constants import CACHE_DIR
+from firedataforge.constants import CACHE_DIR, FIRELIST_CACHE_NAME
 from firedataforge.events import build_firelist, validate_projected_crs
 from firedataforge.examples import fetch_examples
 from firedataforge.pipeline import (
@@ -97,7 +98,7 @@ def main() -> None:
         run_setup_wizard()
         return
     if args.build_firelist:
-        build_firelist()
+        build_firelist(os.path.join(args.cache_dir, FIRELIST_CACHE_NAME))
         return
     if args.fetch_examples:
         try:
@@ -118,6 +119,17 @@ def main() -> None:
 
     if not args.event_id and not args.batch:
         parser.error("an event_id or --batch is required")
+
+    if args.resolution <= 0:
+        parser.error(f"--resolution must be positive, got {args.resolution}")
+    if args.workers <= 0:
+        parser.error(f"--workers must be positive, got {args.workers}")
+    if args.layer_workers <= 0:
+        parser.error(f"--layer-workers must be positive, got {args.layer_workers}")
+    if args.buffer < 0:
+        parser.error(f"--buffer must be non-negative, got {args.buffer}")
+    if args.interpolation < 0:
+        parser.error(f"--interpolation must be non-negative, got {args.interpolation}")
 
     # Fail fast on an unusable target CRS, before any network resolution: the
     # grid is built in metres, so a geographic or non-metric CRS cannot work.
@@ -159,13 +171,23 @@ def main() -> None:
         layer_workers=args.layer_workers,
     )
 
+    def _is_failed_run(r: dict) -> bool:
+        if r.get("status") == "error":
+            return True
+        counts = r.get("counts") or {}
+        return bool(counts.get("failed", 0) > 0 and counts.get("ok", 0) == 0)
+
     # Earth Engine is initialized lazily and per-event (fail-soft); no global init
     # here, so a GEE outage never blocks the FEDS/FIRMS/HRRR layers.
     if args.batch:
         event_ids = parse_batch_input(args.batch)
         if not event_ids:
             log.error("No valid event IDs found in batch input")
-            return
-        process_batch(event_ids, processing_args, max_workers=args.workers)
+            raise SystemExit(1)
+        results = process_batch(event_ids, processing_args, max_workers=args.workers)
+        if results and all(_is_failed_run(r) for r in results.values()):
+            raise SystemExit(1)
     else:
-        process_single_fire(args.event_id, processing_args)
+        result = process_single_fire(args.event_id, processing_args)
+        if _is_failed_run(result):
+            raise SystemExit(1)

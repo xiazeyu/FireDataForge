@@ -84,6 +84,13 @@ def export_layer(
     stack, labels = packed
 
     dtype = _DTYPE_FALLBACK.get(stack.dtype.name, stack.dtype.name)
+    if stack.dtype.name in ("int64", "uint64") and dtype != stack.dtype.name:
+        info = np.iinfo(np.dtype(dtype))
+        if stack.size and (int(stack.min()) < info.min or int(stack.max()) > info.max):
+            raise OverflowError(
+                f"Layer '{layer.name}' values [{int(stack.min())}, {int(stack.max())}] "
+                f"overflow GeoTIFF fallback dtype {dtype}"
+            )
     stack = stack.astype(dtype, copy=False)
 
     # Derive the transform from the layer's own array shape rather than the task
@@ -100,7 +107,7 @@ def export_layer(
         "driver": "GTiff", "height": height, "width": width, "count": bands,
         "dtype": dtype, "crs": task_info.crs, "transform": transform,
         "tiled": True, "blockxsize": 256, "blockysize": 256,
-        "compress": "deflate", "predictor": 2 if dtype.startswith("f") else 1,
+        "compress": "deflate", "predictor": 3 if dtype.startswith("f") else 2,
     }
     if dtype.startswith("float"):
         profile["nodata"] = float("nan")

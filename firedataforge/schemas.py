@@ -10,6 +10,7 @@ Example:
     from firedataforge.schemas import FireEvent, ProcessingTask, DataLayer, GeoReference
 """
 
+import os
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Optional
@@ -81,6 +82,20 @@ class ProcessingTask:
     t_end_estimated: bool = False
     buffer: int = 100
     aoi_mode: str = "bbox"
+
+    @property
+    def ignition(self) -> datetime:
+        """Day the fire started: cutoff for layers that must show pre-fire state.
+
+        The MTBS event ID ends in the ignition date (``YYYYMMDD``). ``t_start``
+        is the first FEDS step at which the perimeter grows, which can be days
+        later, so the earlier of the two is used.
+        """
+        try:
+            ignition = datetime.strptime(self.event_id[-8:], "%Y%m%d")
+        except ValueError:
+            return self.t_start
+        return min(ignition, self.t_start)
 
 
 @dataclass
@@ -220,7 +235,23 @@ class ProcessingArgs:
     crs: Optional[str] = None
     output_dir: str = "output"
     interpolation: int = 0
-    cache_dir: str = "cache"
+    cache_dir: str = field(
+        default_factory=lambda: os.environ.get("FIREDATAFORGE_CACHE", "cache")
+    )
     verbose: bool = False
     only: Optional[list[str]] = None
     layer_workers: int = 5
+
+    def __post_init__(self) -> None:
+        if self.resolution <= 0:
+            raise ValueError(f"resolution must be positive, got {self.resolution}")
+        if self.buffer < 0:
+            raise ValueError(f"buffer must be non-negative, got {self.buffer}")
+        if self.interpolation < 0:
+            raise ValueError(
+                f"interpolation must be non-negative, got {self.interpolation}"
+            )
+        if self.layer_workers <= 0:
+            raise ValueError(
+                f"layer_workers must be positive, got {self.layer_workers}"
+            )

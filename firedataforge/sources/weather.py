@@ -103,12 +103,9 @@ def hrrr_domain_for(bounds: Sequence[float]) -> Optional[HrrrDomain]:
 
 
 def _task_lonlat_bounds(task_info: ProcessingTask) -> tuple[float, float, float, float]:
-    """Lon/lat envelope of the task grid (corners and edge midpoints)."""
-    minx, miny, maxx, maxy = task_info.bounds
-    xs = [minx, maxx, minx, maxx, (minx + maxx) / 2, (minx + maxx) / 2, minx, maxx]
-    ys = [miny, miny, maxy, maxy, miny, maxy, (miny + maxy) / 2, (miny + maxy) / 2]
-    lons, lats = Transformer.from_crs(task_info.crs, "EPSG:4326", always_xy=True).transform(xs, ys)
-    return min(lons), min(lats), max(lons), max(lats)
+    """Lon/lat envelope of the task grid (densified edges for curvilinear projections)."""
+    tr = Transformer.from_crs(task_info.crs, "EPSG:4326", always_xy=True)
+    return tr.transform_bounds(*task_info.bounds, densify_pts=21)
 
 
 def _weather_grid(
@@ -162,12 +159,14 @@ def _rotate_wind(u: np.ndarray, v: np.ndarray,
 def clip_hrrr_to_task(
     hrrr_data: xr.Dataset,
     task_info: ProcessingTask,
-    target_resolution: int = HRRR_OUTPUT_RESOLUTION
+    target_resolution: int = HRRR_OUTPUT_RESOLUTION,
+    grid_crs: Optional[CRS] = None,
 ) -> xr.Dataset:
     """Clip and reproject HRRR data to match task bounds.
 
-    Transforms HRRR data from its native Lambert Conformal Conic projection
-    to the task CRS and clips to the task bounds.
+    Transforms HRRR data from its native grid projection (CONUS Lambert
+    Conformal Conic or HRRR-Alaska Polar Stereographic) to the task CRS and
+    clips to the task bounds.
 
     The output grid spans exactly ``task_info.bounds``: the cell count is
     ``target_resolution`` rounded to whole cells and the cell size is then the
@@ -178,6 +177,10 @@ def clip_hrrr_to_task(
         hrrr_data: HRRR xarray Dataset from Herbie.
         task_info: Task configuration with bounds and CRS.
         target_resolution: Nominal output resolution in meters.
+        grid_crs: Native grid CRS (preferred: :attr:`HrrrDomain.crs`). Falls
+            back to ``hrrr_data.rio.crs`` when omitted; deliberately avoids
+            ``hrrr_data.herbie.crs``, whose CF round-trip drops
+            ``latitude_of_projection_origin=90`` for HRRR-Alaska.
 
     Returns:
         Reprojected and clipped xarray Dataset.
@@ -186,18 +189,41 @@ def clip_hrrr_to_task(
     assert "x" in hrrr_data.dims and "y" in hrrr_data.dims, (
         "HRRR data must have 'x' and 'y' dimensions"
     )
-    assert hrrr_data.rio.crs is not None, (
-        "HRRR data must have a valid CRS for reprojection"
-    )
+    rio_crs = hrrr_data.rio.crs
+    if grid_crs is None:
+        assert rio_crs is not None, (
+            "HRRR data must have a valid CRS for reprojection"
+        )
+        crs = CRS.from_user_input(rio_crs)
+    else:
+        crs = CRS.from_user_input(grid_crs)
+        if rio_crs is not None:
+            try:
+                if CRS.from_user_input(rio_crs) != crs:
+                    log.debug(
+                        "HRRR dataset rio.crs (%s) differs from domain grid_crs (%s); "
+                        "using grid_crs", rio_crs, crs,
+                    )
+            except Exception:
+                pass
 
-    # Get CRS from Herbie accessor (Lambert Conformal Conic)
-    crs = hrrr_data.herbie.crs
-
-    # Transform coordinates from lat/lon to HRRR projection
+    # Transform coordinates from lat/lon to HRRR native projection
     transformer = Transformer.from_crs("EPSG:4326", crs, always_xy=True)
     xx, yy = transformer.transform(
         hrrr_data.longitude.values, hrrr_data.latitude.values
     )
+    xx = np.asarray(xx, dtype=np.float64)
+    yy = np.asarray(yy, dtype=np.float64)
+
+    # Guard against a mismatched CRS: in the true native projection, every row
+    # shares the same x vector and every column shares the same y vector.
+    x_dev = float(np.max(np.abs(xx - xx[:1, :]))) if xx.size else 0.0
+    y_dev = float(np.max(np.abs(yy - yy[:, :1]))) if yy.size else 0.0
+    if x_dev > 1.0 or y_dev > 1.0:
+        raise ValueError(
+            f"HRRR coordinates are not rectilinear under CRS {crs.to_proj4()!r} "
+            f"(max deviation x={x_dev:.2f} m, y={y_dev:.2f} m)"
+        )
 
     # Extract 1D axes from the rectilinear grid
     x_coords = xx[0, :]
@@ -418,7 +444,7 @@ def download_hrrr(
         # Try to get RH directly first
         try:
             ds_rh = H.xarray(":RH:2 m", remove_grib=False)
-            ds_rh = clip_hrrr_to_task(ds_rh, task_info)
+            ds_rh = clip_hrrr_to_task(ds_rh, task_info, grid_crs=domain.crs)
             result['r2'] = ds_rh.r2.values
             result['r2_source'] = 'direct'
         except Exception as e_rh_direct:
@@ -427,12 +453,12 @@ def download_hrrr(
             try:
                 # Get 2m temperature (in Kelvin)
                 ds_t2m = H.xarray(":TMP:2 m", remove_grib=False)
-                ds_t2m = clip_hrrr_to_task(ds_t2m, task_info)
+                ds_t2m = clip_hrrr_to_task(ds_t2m, task_info, grid_crs=domain.crs)
                 t2m_kelvin = ds_t2m.t2m.values
 
                 # Get 2m dewpoint temperature (in Kelvin)
                 ds_dpt = H.xarray(":DPT:2 m", remove_grib=False)
-                ds_dpt = clip_hrrr_to_task(ds_dpt, task_info)
+                ds_dpt = clip_hrrr_to_task(ds_dpt, task_info, grid_crs=domain.crs)
                 dpt_kelvin = ds_dpt.d2m.values
 
                 # Convert Kelvin to Celsius
@@ -449,7 +475,7 @@ def download_hrrr(
 
         try:
             ds_wind = H.xarray(":(?:UGRD|VGRD):10 m", remove_grib=False)
-            ds_wind = clip_hrrr_to_task(ds_wind, task_info)
+            ds_wind = clip_hrrr_to_task(ds_wind, task_info, grid_crs=domain.crs)
             result['u10'], result['v10'] = _rotate_wind(
                 ds_wind.u10.values, ds_wind.v10.values, rotation)
         except Exception as e_wind:

@@ -12,6 +12,8 @@ style: a server that omits ``Content-Length`` simply yields an indeterminate
 """
 
 import os
+import re
+import tempfile
 import threading
 import urllib.error
 import urllib.request
@@ -19,6 +21,22 @@ import zipfile
 from typing import Optional
 
 from tqdm import tqdm
+
+from firedataforge.constants import _apply_default_mode
+
+_CONTENT_RANGE_RE = re.compile(r"^bytes\s+(\d+)-(\d+)/(\d+)$")
+
+
+def _parse_content_range(header: str) -> Optional[tuple[int, int, int]]:
+    """Parse ``bytes <start>-<end>/<total>`` strictly, returning ``None`` if invalid."""
+    m = _CONTENT_RANGE_RE.match((header or "").strip())
+    if not m:
+        return None
+    return int(m.group(1)), int(m.group(2)), int(m.group(3))
+
+
+class _RangeNotHonored(Exception):
+    """Internal signal that a server ignored HTTP Range (e.g. returned 200)."""
 
 _USER_AGENT = "FireDataForge/0.1 (+https://github.com/xiazeyu/FireDataForge)"
 
@@ -62,18 +80,23 @@ def download_to_file(
     Returns:
         ``dest_path``.
     """
-    os.makedirs(os.path.dirname(dest_path) or ".", exist_ok=True)
+    parent = os.path.dirname(dest_path) or "."
+    os.makedirs(parent, exist_ok=True)
     req_headers = {"User-Agent": _USER_AGENT}
     if headers:
         req_headers.update(headers)
     label = desc or os.path.basename(dest_path)
-    tmp = f"{dest_path}.part"
+    fd, tmp = tempfile.mkstemp(
+        dir=parent, prefix=f".{os.path.basename(dest_path)}.", suffix=".part"
+    )
+    os.close(fd)
     try:
         if connections > 1 and _parallel_download(
                 url, tmp, req_headers, connections, timeout, label):
             pass  # tmp now holds the complete file
         else:
             _single_download(url, tmp, req_headers, timeout, label)
+        _apply_default_mode(tmp)
         os.replace(tmp, dest_path)
     finally:
         if os.path.exists(tmp):
@@ -87,7 +110,9 @@ def _single_download(
     """Stream the whole body over one connection into ``tmp``."""
     req = urllib.request.Request(url, headers=req_headers)
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        total = int(resp.headers.get("Content-Length") or 0) or None
+        raw_cl = resp.headers.get("Content-Length")
+        total = int(raw_cl) if raw_cl and raw_cl.isdigit() else None
+        written = 0
         with open(tmp, "wb") as fh, tqdm(
             total=total, desc=label,
             unit="B", unit_scale=True, unit_divisor=1024,
@@ -98,7 +123,12 @@ def _single_download(
                 if not block:
                     break
                 fh.write(block)
+                written += len(block)
                 bar.update(len(block))
+        if total is not None and written != total:
+            raise OSError(
+                f"Incomplete download for {url}: received {written} of {total} bytes"
+            )
 
 
 def _parallel_download(
@@ -125,6 +155,7 @@ def _parallel_download(
         presize.truncate(total)
 
     errors: list[Exception] = []
+    errors_lock = threading.Lock()
     write_lock = threading.Lock()
     bar_lock = threading.Lock()
 
@@ -134,24 +165,51 @@ def _parallel_download(
         disable=None, leave=False,
     ) as bar:
         def worker(start: int, end: int) -> None:
+            expected_len = end - start + 1
             try:
                 h = dict(req_headers)
                 h["Range"] = f"bytes={start}-{end}"
                 req = urllib.request.Request(url, headers=h)
                 with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    status = getattr(resp, "status", None)
+                    if status == 200:
+                        raise _RangeNotHonored(
+                            f"Server returned HTTP 200 instead of 206 for bytes={start}-{end}"
+                        )
+                    if status != 206:
+                        raise OSError(
+                            f"Unexpected HTTP {status} for range bytes={start}-{end}"
+                        )
+                    cr = (resp.headers.get("Content-Range") or "").strip()
+                    parsed_cr = _parse_content_range(cr)
+                    if parsed_cr != (start, end, total):
+                        raise OSError(
+                            f"Mismatched Content-Range {cr!r} (expected 'bytes {start}-{end}/{total}')"
+                        )
                     pos = start
+                    received = 0
                     while True:
                         block = resp.read(_CHUNK)
                         if not block:
                             break
+                        received += len(block)
+                        if received > expected_len:
+                            raise OSError(
+                                f"Segment bytes={start}-{end} exceeded expected {expected_len} bytes"
+                            )
                         with write_lock:  # serialise the seek+write pair only
                             fh.seek(pos)
                             fh.write(block)
                         pos += len(block)
                         with bar_lock:
                             bar.update(len(block))
+                    if received != expected_len:
+                        raise OSError(
+                            f"Truncated segment bytes={start}-{end}: got {received} of {expected_len} bytes"
+                        )
             except Exception as exc:  # pragma: no cover - network dependent
-                errors.append(exc)
+                with errors_lock:
+                    errors.append(exc)
 
         workers = [
             threading.Thread(target=worker, args=(s, e), daemon=True)
@@ -163,7 +221,14 @@ def _parallel_download(
             t.join()
 
     if errors:
-        raise errors[0]
+        if all(isinstance(e, _RangeNotHonored) for e in errors):
+            return False
+        non_range = [e for e in errors if not isinstance(e, _RangeNotHonored)]
+        raise (non_range[0] if non_range else errors[0])
+    if os.path.getsize(tmp) != total:
+        raise OSError(
+            f"Downloaded size mismatch for {url}: got {os.path.getsize(tmp)} of {total} bytes"
+        )
     return True
 
 

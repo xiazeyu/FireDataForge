@@ -19,10 +19,16 @@ fail-soft: if the fetch can't happen, the FEDS-derived layers simply skip. Set
 import io
 import logging
 import os
+import re
+import tempfile
 import threading
 import urllib.request
 import zipfile
 from typing import Optional
+
+from firedataforge.constants import _apply_default_mode
+
+_CONTENT_RANGE_RE = re.compile(r"^bytes\s+(\d+)-(\d+)/(\d+)$")
 
 from firedataforge.constants import (
     FEDS_CACHE_DIR, FEDS_DIR, FEDS_MTBS_FIRELIST_NAME, FEDS_MTBS_FIRELIST_URL,
@@ -94,10 +100,29 @@ class _HTTPRangeFile(io.RawIOBase):
         if n <= 0 or self.pos >= self.size:
             return b""
         end = min(self.pos + n, self.size) - 1
+        expected = end - self.pos + 1
         req = urllib.request.Request(
             self.url, headers={"Range": f"bytes={self.pos}-{end}", "User-Agent": _USER_AGENT})
         with urllib.request.urlopen(req, timeout=120) as resp:
+            status = getattr(resp, "status", None)
+            if status != 206:
+                raise OSError(
+                    f"Expected HTTP 206 for range bytes={self.pos}-{end} from {self.url}, got {status}"
+                )
+            cr = (resp.headers.get("Content-Range") or "").strip()
+            m = _CONTENT_RANGE_RE.match(cr)
+            if not m or (int(m.group(1)), int(m.group(2)), int(m.group(3))) != (
+                self.pos, end, self.size
+            ):
+                raise OSError(
+                    f"Missing or mismatched Content-Range {cr!r} "
+                    f"(expected 'bytes {self.pos}-{end}/{self.size}')"
+                )
             data = resp.read()
+        if len(data) != expected:
+            raise OSError(
+                f"Incomplete range read bytes={self.pos}-{end}: got {len(data)} of {expected} bytes"
+            )
         self.pos += len(data)
         return data
 
@@ -128,11 +153,19 @@ def _get_remote_zip() -> Optional[zipfile.ZipFile]:
 def _extract_member(zf: zipfile.ZipFile, member: str, dest_path: str) -> str:
     """Range-extract one zip member to ``dest_path`` atomically. Caller holds ``_lock``."""
     data = zf.read(member)
-    os.makedirs(os.path.dirname(dest_path) or ".", exist_ok=True)
-    tmp = f"{dest_path}.part"
-    with open(tmp, "wb") as fh:
-        fh.write(data)
-    os.replace(tmp, dest_path)
+    parent = os.path.dirname(dest_path) or "."
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(
+        dir=parent, prefix=f".{os.path.basename(dest_path)}.", suffix=".part"
+    )
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        _apply_default_mode(tmp)
+        os.replace(tmp, dest_path)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
     log.info(f"Fetched {member} ({len(data)/1024:.0f} KB) -> {dest_path}")
     return dest_path
 

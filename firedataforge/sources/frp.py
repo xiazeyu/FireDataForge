@@ -1,12 +1,15 @@
-"""VIIRS Fire Radiative Power: FIRMS/firepix loaders, mass-preserving
-Gaussian splat, and optional perimeter masking."""
+"""VIIRS Fire Radiative Power: FIRMS/firepix loaders and a mass-preserving
+Gaussian splat, confined to the fire perimeter when there is one."""
 
 import json
 import logging
 import os
+import tempfile
+import threading
+import time
 import urllib.error
 import urllib.request
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from io import StringIO
 from typing import Literal, Optional
 
@@ -20,7 +23,9 @@ from firedataforge.constants import (
     CACHE_DIR, DEFAULT_FIREPIX_DIR, DEFAULT_FIRMS_DIR,
     FIREPIX_CACHE_NAME, FIRMS_API_BASE, FIRMS_API_MAX_DAYS,
     FIRMS_API_SOURCES, FIRMS_CACHE_NAME, FIRMS_FILES, FIRMS_USECOLS,
+    _apply_default_mode,
 )
+from firedataforge.errors import LayerUnavailable
 from firedataforge.schemas import DataLayer, ProcessingTask
 from firedataforge.sources.feds import (
     FEDS_HALF_STEP, FEDS_OVERPASS_HOURS, feds_label_to_utc, feds_longitude,
@@ -32,6 +37,23 @@ log = logging.getLogger(__name__)
 # Module-level caches (avoid re-reading large CSVs across events).
 _firms_cache: dict = {}
 _firepix_cache: dict = {}
+_cache_lock = threading.Lock()
+_firms_path_locks: dict[str, threading.Lock] = {}
+
+_FIRMS_META_SCHEMA = 2
+_FIRMS_RETRY_ATTEMPTS = 3
+_FIRMS_RETRY_BACKOFF_S = 1.0
+
+
+def _lock_for_path(path: str) -> threading.Lock:
+    """Return a per-path lock serializing concurrent FIRMS cache fetches."""
+    key = os.path.abspath(path)
+    with _cache_lock:
+        lock = _firms_path_locks.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _firms_path_locks[key] = lock
+        return lock
 
 
 def _frp_window(task_info: ProcessingTask) -> tuple[datetime, datetime]:
@@ -47,44 +69,75 @@ def _frp_window(task_info: ProcessingTask) -> tuple[datetime, datetime]:
 
 
 def _atomic_write_csv(df: pd.DataFrame, path: str) -> None:
-    """Write ``df`` to ``path`` atomically (tmp + rename) to avoid torn reads."""
-    tmp = f"{path}.part"
-    df.to_csv(tmp, index=False)
-    os.replace(tmp, path)
+    """Write ``df`` to ``path`` atomically (unique tmp + rename) to avoid races."""
+    parent = os.path.dirname(path) or "."
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=parent, prefix=f".{os.path.basename(path)}.", suffix=".part")
+    os.close(fd)
+    try:
+        df.to_csv(tmp, index=False)
+        _apply_default_mode(tmp)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
 
 
 def _atomic_write_json(obj: dict, path: str) -> None:
-    """Write ``obj`` as JSON to ``path`` atomically (tmp + rename)."""
-    tmp = f"{path}.part"
-    with open(tmp, "w") as fh:
-        json.dump(obj, fh)
-    os.replace(tmp, path)
+    """Write ``obj`` as JSON to ``path`` atomically (unique tmp + rename)."""
+    parent = os.path.dirname(path) or "."
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=parent, prefix=f".{os.path.basename(path)}.", suffix=".part")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(obj, fh)
+        _apply_default_mode(tmp)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+
+
+def _to_naive_utc(dt: datetime) -> datetime:
+    """Normalize a datetime (naive UTC or tz-aware) to naive UTC for comparison."""
+    if dt.tzinfo is not None:
+        return dt.astimezone(timezone.utc).replace(tzinfo=None)
+    return dt
 
 
 def _firms_cache_covers(meta_path: str, requested: dict, eps: float = 1e-6) -> bool:
-    """True if a cached FIRMS slice's AOI + time window covers ``requested``.
+    """True if a cached FIRMS slice is verified complete and covers ``requested``.
 
-    The streamed FIRMS slice is specific to the bounding box and date window it was
-    fetched for, so a rerun with a wider AOI (larger ``--buffer``/``--resolution``
-    or a different ``--crs``) or a longer window must re-fetch rather than silently
-    reuse an under-covered cache. A cache written without this sidecar (older
-    versions) is treated as not-covering, so it is refreshed once.
+    Requires ``complete: true``, matching ``sources``, and a ``fetched_at``
+    timestamp at least 1 day past the requested window end (so in-progress or
+    near-real-time fires whose ``t_end`` is today/future are always refreshed).
     """
     try:
         with open(meta_path) as fh:
             cached = json.load(fh)
+        if cached.get("complete") is not True:
+            return False
+        if cached.get("sources") != requested.get("sources"):
+            return False
+        req_start = _to_naive_utc(datetime.fromisoformat(requested["t_start"]))
+        req_end = _to_naive_utc(datetime.fromisoformat(requested["t_end"]))
+        cached_start = _to_naive_utc(datetime.fromisoformat(cached["t_start"]))
+        cached_end = _to_naive_utc(datetime.fromisoformat(cached["t_end"]))
+        fetched_raw = cached.get("fetched_at")
+        if not fetched_raw:
+            return False
+        fetched_at = _to_naive_utc(datetime.fromisoformat(fetched_raw))
+        # Do not freeze a cache fetched before the requested window closed
+        # (+1 day margin for NRT latency / UTC day rollover).
+        if fetched_at < req_end + timedelta(days=1):
+            return False
         spatial = (
             requested["min_lon"] >= cached["min_lon"] - eps
             and requested["min_lat"] >= cached["min_lat"] - eps
             and requested["max_lon"] <= cached["max_lon"] + eps
             and requested["max_lat"] <= cached["max_lat"] + eps
         )
-        temporal = (
-            datetime.fromisoformat(requested["t_start"])
-            >= datetime.fromisoformat(cached["t_start"])
-            and datetime.fromisoformat(requested["t_end"])
-            <= datetime.fromisoformat(cached["t_end"])
-        )
+        temporal = req_start >= cached_start and req_end <= cached_end
         return spatial and temporal
     except (OSError, ValueError, KeyError):
         return False
@@ -106,17 +159,17 @@ def _fetch_firms_area(
     window, so longer events are fetched in consecutive chunks; standard
     processing (archive) and near-real-time sources are both queried and merged.
 
-    Args:
-        min_lon, min_lat, max_lon, max_lat: Bounding box in EPSG:4326.
-        t_start, t_end: Inclusive datetime range to fetch.
-        map_key: NASA FIRMS MAP_KEY.
-
-    Returns:
-        DataFrame with the raw FIRMS Area API columns (may be empty).
+    Raises:
+        LayerUnavailable: If the API rejects the MAP_KEY (non-retryable).
+        RuntimeError: If any chunk/source fails after retries so callers never
+            cache partial or failed fetches as complete.
     """
     area = f"{min_lon:.6f},{min_lat:.6f},{max_lon:.6f},{max_lat:.6f}"
     start_date = t_start.date()
-    end_date = t_end.date()
+    today_utc = datetime.now(timezone.utc).date()
+    end_date = min(t_end.date(), today_utc)
+    if start_date > end_date:
+        return pd.DataFrame(columns=FIRMS_USECOLS)
 
     frames: list[pd.DataFrame] = []
     cur = start_date
@@ -124,24 +177,70 @@ def _fetch_firms_area(
         span = min(FIRMS_API_MAX_DAYS, (end_date - cur).days + 1)
         for source in FIRMS_API_SOURCES:
             url = f"{FIRMS_API_BASE}/{map_key}/{source}/{area}/{span}/{cur.isoformat()}"
-            try:
-                with urllib.request.urlopen(url, timeout=120) as resp:
-                    text = resp.read().decode("utf-8", "replace")
-            except urllib.error.HTTPError as e:
-                log.warning(f"FIRMS API HTTP {e.code} for {source} {cur}: {e.reason}")
-                continue
-            except urllib.error.URLError as e:
-                log.warning(f"FIRMS API request failed for {source} {cur}: {e.reason}")
-                continue
+            text: Optional[str] = None
+            last_err: Optional[str] = None
+            for attempt in range(_FIRMS_RETRY_ATTEMPTS):
+                try:
+                    with urllib.request.urlopen(url, timeout=120) as resp:
+                        text = resp.read().decode("utf-8", "replace")
+                    last_err = None
+                    break
+                except urllib.error.HTTPError as e:
+                    last_err = f"HTTP {e.code} ({e.reason})"
+                    retryable = e.code == 429 or 500 <= e.code < 600
+                    log.warning(
+                        f"FIRMS API HTTP {e.code} for {source} {cur}: {e.reason}"
+                    )
+                    if retryable and attempt + 1 < _FIRMS_RETRY_ATTEMPTS:
+                        retry_after = None
+                        if e.headers is not None:
+                            raw_ra = e.headers.get("Retry-After")
+                            if raw_ra is not None:
+                                try:
+                                    retry_after = max(0.0, min(float(raw_ra), 30.0))
+                                except ValueError:
+                                    retry_after = None
+                        delay = (
+                            retry_after
+                            if retry_after is not None
+                            else _FIRMS_RETRY_BACKOFF_S * (2 ** attempt)
+                        )
+                        time.sleep(delay)
+                        continue
+                    break
+                except urllib.error.URLError as e:
+                    last_err = f"URLError ({e.reason})"
+                    log.warning(
+                        f"FIRMS API request failed for {source} {cur}: {e.reason}"
+                    )
+                    if attempt + 1 < _FIRMS_RETRY_ATTEMPTS:
+                        time.sleep(_FIRMS_RETRY_BACKOFF_S * (2 ** attempt))
+                        continue
+                    break
+
+            if last_err is not None or text is None:
+                # Fail fast on the first failed chunk so we do not amplify
+                # requests (or trigger cascading 429 rate limits) on later chunks.
+                raise RuntimeError(
+                    f"FIRMS API fetch failed for {source} {cur}: "
+                    f"{last_err or 'no response'}"
+                )
 
             header = text.lstrip().split("\n", 1)[0].lower()
             if "latitude" not in header or "longitude" not in header:
-                # Not a CSV payload -> error message (bad/expired key, quota, etc.)
+                snippet = text.strip()[:200]
+                lower = snippet.lower()
+                if "invalid" in lower and ("map_key" in lower or "key" in lower):
+                    raise LayerUnavailable(
+                        f"FIRMS API rejected MAP_KEY: {snippet}"
+                    )
                 log.warning(
                     f"FIRMS API returned a non-data response for {source} {cur}: "
-                    f"{text.strip()[:200]}"
+                    f"{snippet}"
                 )
-                continue
+                raise RuntimeError(
+                    f"FIRMS API returned non-CSV response for {source} {cur}: {snippet}"
+                )
 
             df = pd.read_csv(StringIO(text))
             if len(df):
@@ -149,9 +248,22 @@ def _fetch_firms_area(
         cur = cur + timedelta(days=span)
 
     if not frames:
-        # Empty-but-typed so the cached CSV round-trips (header row, 0 rows).
+        # Legitimate 200 header-only responses: empty-but-typed so cached CSV round-trips.
         return pd.DataFrame(columns=FIRMS_USECOLS)
     return pd.concat(frames, ignore_index=True)
+
+
+def _satellites_per_overpass(df: pd.DataFrame, lon: float) -> pd.Series:
+    """Number of satellites that detected the fire in each point's half-day.
+
+    S-NPP and NOAA-20 fly the same orbit ~50 min apart, so both measure the same
+    fire in each half-day. FRP is a power: adding the two doubles it. Dividing
+    every detection by this count makes a half-day's total the mean of what each
+    satellite saw, the same quantity the S-NPP-only firepix archive gives, and a
+    satellite that was down does not pull the mean towards zero.
+    """
+    half_day = _overpass_groups(df["t"], lon, 12)
+    return df.groupby(half_day)["Satellite"].transform("nunique")
 
 
 def _firms_add_time(df: pd.DataFrame) -> pd.DataFrame:
@@ -183,17 +295,19 @@ def clear_frp_cache() -> None:
 def _get_perimeter_masks_from_data(
     perimeter_data: DataLayer,
 ) -> tuple[list[np.ndarray], list[datetime]]:
-    """Extract perimeter masks and timestamps from DataLayer.
+    """Extract observed perimeter masks and timestamps from DataLayer.
 
-    Converts the output of process_feds25mtbs into the format needed
-    for FRP masking.
-
-    Args:
-        perimeter_data: DataLayer from process_feds25mtbs.
-
-    Returns:
-        Tuple of (list of perimeter masks, list of timestamps).
+    Raises:
+        ValueError: If ``perimeter_data`` contains synthetically interpolated
+            frames (which blend future perimeters and would leak future
+            information into FRP masking).
     """
+    if (perimeter_data.note or {}).get("interpolate"):
+        raise ValueError(
+            "Refusing to mask FRP with an interpolated burn_perimeter layer "
+            "(synthetic frames blend future perimeters). Pass the uninterpolated "
+            "observed perimeter layer instead."
+        )
     masks = [mask.astype(bool) for mask in perimeter_data.data]
     timestamps = perimeter_data.timestamps or []
     return masks, timestamps
@@ -255,21 +369,16 @@ def _load_firms_data(
             are cached under its fixed ``FIRMS`` subfolder.
 
     Returns:
-        DataFrame with columns [Lat, Lon, FRP, Confidence, DNFlag, t, Event_ID].
+        DataFrame with columns [Lat, Lon, FRP, Confidence, DNFlag, t, Event_ID,
+        Satellite].
     """
     log.info(f"Loading FIRMS data for event {task_info.event_id} (year {task_info.year})")
 
-    # Transform bounds from target CRS back to lat/lon for filtering
+    # Transform bounds from target CRS back to lat/lon using densified edges
     transformer = Transformer.from_crs(task_info.crs, "EPSG:4326", always_xy=True)
-    minx, miny, maxx, maxy = task_info.bounds
-
-    # Transform all four corners
-    corners_x = [minx, maxx, minx, maxx]
-    corners_y = [miny, miny, maxy, maxy]
-    lons, lats = transformer.transform(corners_x, corners_y)
-
-    min_lon, max_lon = min(lons), max(lons)
-    min_lat, max_lat = min(lats), max(lats)
+    min_lon, min_lat, max_lon, max_lat = transformer.transform_bounds(
+        *task_info.bounds, densify_pts=21
+    )
 
     # Add buffer
     min_lon -= buffer_deg
@@ -293,33 +402,40 @@ def _load_firms_data(
         firms_cache_dir = os.path.join(cache_dir, FIRMS_CACHE_NAME)
         cache_path = os.path.join(firms_cache_dir, f"{task_info.event_id}.csv")
         meta_path = os.path.join(firms_cache_dir, f"{task_info.event_id}.meta.json")
-        # The streamed slice is specific to this bbox + window; record them in a
-        # sidecar so a later, wider rerun re-fetches instead of reusing a slice
-        # that does not cover the new AOI/window.
+        now_utc = datetime.now(timezone.utc)
         requested = {
             "min_lon": min_lon, "min_lat": min_lat,
             "max_lon": max_lon, "max_lat": max_lat,
             "t_start": t_start.isoformat(), "t_end": t_end.isoformat(),
+            "sources": list(FIRMS_API_SOURCES),
+            "complete": _to_naive_utc(now_utc) >= _to_naive_utc(t_end) + timedelta(days=1),
+            "fetched_at": now_utc.isoformat(timespec="seconds"),
+            "schema": _FIRMS_META_SCHEMA,
         }
-        if os.path.exists(cache_path) and _firms_cache_covers(meta_path, requested):
-            log.info(f"Using cached FIRMS slice: {cache_path}")
-            try:
-                raw = pd.read_csv(cache_path)
-            except pd.errors.EmptyDataError:
-                raw = pd.DataFrame(columns=FIRMS_USECOLS)
-        else:
-            log.info(
-                f"Streaming FIRMS data from Area API for bbox "
-                f"({min_lon:.4f},{min_lat:.4f},{max_lon:.4f},{max_lat:.4f}) "
-                f"{t_start.date()}..{t_end.date()}"
-            )
-            raw = _fetch_firms_area(
-                min_lon, min_lat, max_lon, max_lat, t_start, t_end, map_key
-            )
-            os.makedirs(firms_cache_dir, exist_ok=True)
-            _atomic_write_csv(raw, cache_path)
-            _atomic_write_json(requested, meta_path)
-            log.info(f"  Cached {len(raw):,} FIRMS points to {cache_path}")
+        with _lock_for_path(cache_path):
+            if os.path.exists(cache_path) and _firms_cache_covers(meta_path, requested):
+                log.info(f"Using cached FIRMS slice: {cache_path}")
+                try:
+                    raw = pd.read_csv(cache_path)
+                except pd.errors.EmptyDataError:
+                    raw = pd.DataFrame(columns=FIRMS_USECOLS)
+            else:
+                log.info(
+                    f"Streaming FIRMS data from Area API for bbox "
+                    f"({min_lon:.4f},{min_lat:.4f},{max_lon:.4f},{max_lat:.4f}) "
+                    f"{t_start.date()}..{t_end.date()}"
+                )
+                raw = _fetch_firms_area(
+                    min_lon, min_lat, max_lon, max_lat, t_start, t_end, map_key
+                )
+                os.makedirs(firms_cache_dir, exist_ok=True)
+                # Remove any stale sidecar before replacing the CSV so a crash
+                # between the two writes cannot pair a new CSV with old meta.
+                if os.path.exists(meta_path):
+                    os.remove(meta_path)
+                _atomic_write_csv(raw, cache_path)
+                _atomic_write_json(requested, meta_path)
+                log.info(f"  Cached {len(raw):,} FIRMS points to {cache_path}")
 
         if len(raw):
             missing = [c for c in FIRMS_USECOLS if c not in raw.columns]
@@ -358,7 +474,7 @@ def _load_firms_data(
                 f"archive CSVs in {firms_dir}/ ({', '.join(FIRMS_FILES)})."
             )
         log.warning("No FIRMS data found for the specified bounds and time range")
-        return pd.DataFrame(columns=['Lat', 'Lon', 'FRP', 'Confidence', 'DNFlag', 't', 'Event_ID'])
+        return pd.DataFrame(columns=['Lat', 'Lon', 'FRP', 'Confidence', 'DNFlag', 't', 'Event_ID', 'Satellite'])
 
     # Apply exact spatial + temporal filtering to every source frame.
     all_data = []
@@ -377,7 +493,7 @@ def _load_firms_data(
 
     if not all_data:
         log.warning("No FIRMS data found for the specified bounds and time range")
-        return pd.DataFrame(columns=['Lat', 'Lon', 'FRP', 'Confidence', 'DNFlag', 't', 'Event_ID'])
+        return pd.DataFrame(columns=['Lat', 'Lon', 'FRP', 'Confidence', 'DNFlag', 't', 'Event_ID', 'Satellite'])
 
     combined = pd.concat(all_data, ignore_index=True)
 
@@ -392,7 +508,8 @@ def _load_firms_data(
         'Confidence': combined['confidence'],
         'DNFlag': combined['daynight'],
         't': combined['t'],
-        'Event_ID': task_info.event_id
+        'Event_ID': task_info.event_id,
+        'Satellite': combined['satellite'].astype(str),
     })
 
     log.info(f"Total FIRMS points loaded: {len(output)}")
@@ -437,26 +554,31 @@ def _load_firepix_data(
     if not os.path.exists(filepath):
         raise FileNotFoundError(f"Firepix file not found: {filepath}")
 
-    # Check cache first
-    if filepath in _firepix_cache:
-        log.info(f"Using cached firepix data for year {task_info.year}")
-        df = _firepix_cache[filepath]
-    else:
-        log.info(f"Loading firepix data from {filepath}")
-        df = pd.read_csv(filepath)
-        df["t"] = pd.to_datetime(df["t"])
-        _firepix_cache[filepath] = df
-        log.info(f"  Cached {len(df):,} firepix points for year {task_info.year}")
+    # Check cache first (serialized so parallel day/night threads load once)
+    with _cache_lock:
+        if filepath in _firepix_cache:
+            log.info(f"Using cached firepix data for year {task_info.year}")
+            df = _firepix_cache[filepath]
+        else:
+            log.info(f"Loading firepix data from {filepath}")
+            df = pd.read_csv(filepath)
+            df["t"] = pd.to_datetime(df["t"])
+            _firepix_cache[filepath] = df
+            log.info(f"  Cached {len(df):,} firepix points for year {task_info.year}")
 
     # Filter by event_id
     df = df[df["Event_ID"] == task_info.event_id].copy()
 
     if df.empty:
         log.warning(f"No firepix data found for event_id: {task_info.event_id}")
-        return pd.DataFrame(columns=['Lat', 'Lon', 'FRP', 'Confidence', 'DNFlag', 't', 'Event_ID'])
+        return pd.DataFrame(columns=['Lat', 'Lon', 'FRP', 'Confidence', 'DNFlag', 't', 'Event_ID', 'FedsStep'])
 
-    # Select relevant columns
+    # Select relevant columns and record the FEDS half-day overpass (00:00 = night,
+    # 12:00 = day) before converting ``t`` to UTC. At high latitudes (Alaska
+    # summer), solar illumination marks ~13-22% of night-step detections as 'D',
+    # so the FEDS label hour is the true overpass identity.
     output = df[['Lat', 'Lon', 'FRP', 'Confidence', 'DNFlag', 't', 'Event_ID']].copy()
+    output["FedsStep"] = np.where(output["t"].dt.hour >= 12, "day", "night")
 
     # Firepix ``t`` is the FEDS half-day label, not an acquisition time: move it
     # to UTC exactly as the perimeter's (same longitude -> identical stamps).
@@ -479,23 +601,25 @@ def _gaussian_splat_rasterize(
     shape: tuple[int, int],
     resolution: int,
     source_resolution: float = 375.0,
+    mask: Optional[np.ndarray] = None,
 ) -> np.ndarray:
     """Rasterize points using Gaussian splatting (mass-preserving).
 
-    Each point's FRP value is spread over a Gaussian footprint sized to the source
-    sensor's pixel (e.g. 375 m for VIIRS), with the weights normalized to sum to one.
-    The total radiative power is therefore conserved: summing the rasterized footprint
-    recovers the point's observed FRP, and a point whose footprint lies within the
-    grid contributes exactly its value to the raster total. Per-pixel values are thus
-    shares of the detection's FRP (much smaller than the observed value), not the
-    observed value itself.
+    Each point's FRP is spread over a Gaussian footprint the size of the source
+    sensor's pixel (375 m for VIIRS), with weights normalized to sum to one, so
+    per-pixel values are shares of the detection's FRP and the footprint sums to it.
 
-    Normalization is over the whole kernel window rather than only its in-bounds
-    part, so the grid edge is lossy rather than accumulative: a detection near the
-    boundary contributes exactly the in-grid fraction of its Gaussian mass, and one
-    whose window falls entirely off the grid contributes nothing. Rescaling by the
-    in-bounds weights instead would deposit a clipped detection's *full* FRP onto
-    the boundary cells.
+    Without ``mask``, weights are normalized over the whole kernel window, in
+    grid or not: a detection near the grid edge contributes only the in-grid
+    fraction of its Gaussian mass, and one whose window is off the grid nothing.
+    Normalizing over the in-grid part would pile the rest onto the edge cells.
+
+    With ``mask`` (the fire perimeter), weights outside it are zero and the rest
+    are normalized, so the detection's full FRP lands inside the perimeter: the
+    fire cannot radiate from ground it has not reached, and masking after the
+    splat would instead discard that share (13% for a median small fire). A
+    detection more than half a sensor pixel from the perimeter is another
+    heat source and is dropped.
 
     Args:
         x: X coordinates in target CRS.
@@ -505,68 +629,63 @@ def _gaussian_splat_rasterize(
         shape: Output shape (height, width).
         resolution: Target pixel resolution in meters.
         source_resolution: Source sensor pixel resolution in meters (default 375m for VIIRS).
+        mask: Boolean perimeter mask of ``shape``, or ``None``.
 
     Returns:
-        Rasterized array whose footprint sum equals the input FRP (mass-preserving).
+        float32 raster of FRP shares (MW).
     """
-    minx, miny, maxx, maxy = bounds
+    minx, _, _, maxy = bounds
     height, width = shape
-
-    # Initialize accumulator
     raster = np.zeros(shape, dtype=np.float64)
 
-    # Calculate Gaussian sigma in pixels
-    # Use half the source resolution as sigma so that ~95% of energy is within the footprint
+    # Gaussian sigma in pixels (sigma = source_resolution / 2 = 187.5 m
+    # for 375 m VIIRS: ~47% of 2D Gaussian mass lies inside the +/-1 sigma square,
+    # ~86.5% within r = 375 m, and ~99.5% within the +/-3 sigma kernel window).
     sigma_pixels = (source_resolution / resolution) / 2.0
-
-    # Kernel radius: cover 3 sigma in each direction
     kernel_radius = int(np.ceil(3 * sigma_pixels))
+    offsets = np.arange(-kernel_radius, kernel_radius + 1)
 
-    # Convert coordinates to fractional pixel indices
-    px = (x - minx) / resolution
-    py = (maxy - y) / resolution
+    # Farthest a detection may sit from the nearest perimeter cell centre: half a
+    # sensor pixel, or half a cell diagonal on grids coarser than that.
+    reach_sq = max(source_resolution / 2.0 / resolution, np.sqrt(0.5)) ** 2
 
-    for i in range(len(values)):
-        # Center pixel
-        px_center = int(np.round(px[i]))
-        py_center = int(np.round(py[i]))
+    # Fractional pixel coordinates
+    px = (np.asarray(x, dtype=float) - minx) / resolution
+    py = (maxy - np.asarray(y, dtype=float)) / resolution
 
-        val = values[i]
+    n_dropped = 0
+    for pxi, pyi, val in zip(px, py, np.asarray(values, dtype=float)):
+        cols = int(np.round(pxi)) + offsets
+        rows = int(np.round(pyi)) + offsets
+        # Squared distance from the point to each cell centre
+        dx_sq = (cols + 0.5 - pxi) ** 2
+        dy_sq = (rows + 0.5 - pyi) ** 2
+        wx = np.exp(-dx_sq / (2 * sigma_pixels**2))
+        wy = np.exp(-dy_sq / (2 * sigma_pixels**2))
 
-        # Pass 1: accumulate the Gaussian weights over the WHOLE kernel window,
-        # in bounds or not, while collecting only the cells that land on the grid.
-        # Normalizing by the in-bounds sum alone would rescale a clipped footprint
-        # back up to the detection's full FRP -- piling the off-grid mass onto the
-        # boundary cells, and inflating every in-bounds cell of that footprint by
-        # the same factor. Interior detections are unaffected: their window lies
-        # entirely in bounds, so this sum is identical to the in-bounds one.
-        cells = []
-        wsum = 0.0
-        for dy in range(-kernel_radius, kernel_radius + 1):
-            for dx in range(-kernel_radius, kernel_radius + 1):
-                row = py_center + dy
-                col = px_center + dx
+        in_c = (cols >= 0) & (cols < width)
+        in_r = (rows >= 0) & (rows < height)
+        if not (in_c.any() and in_r.any()):
+            n_dropped += mask is not None
+            continue
+        win = (slice(rows[in_r][0], rows[in_r][-1] + 1),
+               slice(cols[in_c][0], cols[in_c][-1] + 1))
+        weights = np.outer(wy[in_r], wx[in_c])
+        total = wy.sum() * wx.sum()
 
-                # Distance from point center to pixel center
-                dist_x = (col + 0.5) - px[i]
-                dist_y = (row + 0.5) - py[i]
-                dist_sq = dist_x**2 + dist_y**2
-                w = np.exp(-dist_sq / (2 * sigma_pixels**2))
-                wsum += w
+        if mask is not None:
+            inside = mask[win]
+            dist_sq = np.add.outer(dy_sq[in_r], dx_sq[in_c])
+            if not inside.any() or dist_sq[inside].min() > reach_sq:
+                n_dropped += 1
+                continue
+            weights = weights * inside
+            total = weights.sum()
 
-                if 0 <= row < height and 0 <= col < width:
-                    cells.append((row, col, w))
+        raster[win] += val * weights / total
 
-        # Pass 2: deposit val * w / sum(w) so the footprint weights sum to one and
-        # the point's full FRP is conserved (mass-preserving): a detection whose
-        # footprint lies entirely within the grid contributes exactly ``val`` to the
-        # raster total, a clipped footprint contributes exactly the in-grid fraction
-        # of its Gaussian mass, and a detection whose window is wholly off the grid
-        # contributes nothing.
-        if wsum > 0:
-            for row, col, w in cells:
-                raster[row, col] += val * w / wsum
-
+    if n_dropped:
+        log.info(f"Ignored {n_dropped} of {len(px)} detections outside the perimeter")
     return raster.astype(np.float32)
 
 
@@ -671,6 +790,8 @@ def _rasterize_fire_points(
     Groups fire points by time intervals and creates FRP rasters using the
     mass-preserving Gaussian splat, or, when ``point_max`` is set, a per-pixel
     maximum of the raw FRP (for ``fireline_max_frp``, which needs true MW intensity).
+    Splatted FRP is averaged over the satellites seen in each half-day
+    (:func:`_satellites_per_overpass`) when the points name their satellite.
 
     Args:
         df: DataFrame with fire point data.
@@ -715,28 +836,42 @@ def _rasterize_fire_points(
     for tg in tqdm(time_groups, desc="Rasterizing FRP"):
         group = df[df["time_group"] == tg]
 
-        # Rasterize: per-pixel max raw FRP, or the mass-preserving Gaussian splat.
-        rasterize = _rasterize_point_max if point_max else _gaussian_splat_rasterize
-        raster = rasterize(
-            group["x"].values,
-            group["y"].values,
-            group["FRP"].values,
-            bounds,
-            shape,
-            resolution,
-        )
-
         # Stamp the frame with its overpass on the perimeter's time grid
         target_time = _overpass_stamp(group["t"], lon, time_of_day)
 
-        # Mask with the perimeter of the FEDS step holding the group's last
-        # detection (stamped within half a step of it), which already includes
-        # these detections. The latest perimeter before the first detection
-        # would cut every pixel the fire grew into during this overpass.
+        # Guard against stray points belonging to an adjacent 12 h overpass.
+        # Firepix stamps sit exactly on the FEDS grid (6 h half-step); FIRMS
+        # points are already partitioned into disjoint 12 h local solar windows
+        # while feds_label_to_utc rounds to the hour and caps west of 157.5W,
+        # so allow +2 h slack on FIRMS to keep valid window-edge detections.
+        if time_of_day in ('day', 'night'):
+            tol = (
+                FEDS_HALF_STEP
+                if "FedsStep" in group.columns
+                else FEDS_HALF_STEP + timedelta(hours=2)
+            )
+            in_step = (group["t"] - pd.Timestamp(target_time)).abs() <= tol
+            group = group[in_step]
+            if group.empty:
+                continue
+
+        # Perimeter of the FEDS step holding the group's last detection (stamped
+        # within half a step of it), which already includes these detections. The
+        # latest perimeter before the first detection would cut every pixel the
+        # fire grew into during this overpass.
         mask_time = group["t"].max().to_pydatetime() + FEDS_HALF_STEP
         mask = _get_perimeter_mask_for_time(mask_time, perimeter_masks, perimeter_timestamps)
-        if mask is not None:
-            raster = raster * mask.astype(np.float32)
+
+        gx, gy, frp = group["x"].values, group["y"].values, group["FRP"].values
+        if point_max:
+            raster = _rasterize_point_max(gx, gy, frp, bounds, shape, resolution)
+            if mask is not None:
+                raster = raster * mask.astype(np.float32)
+        else:
+            if "Satellite" in group.columns:
+                frp = frp / _satellites_per_overpass(group, lon).values
+            raster = _gaussian_splat_rasterize(
+                gx, gy, frp, bounds, shape, resolution, mask=mask)
 
         rasters.append(raster)
         timestamps.append(target_time)
@@ -756,10 +891,11 @@ def _load_frp_points(
 
     Selects the source (FEDS25MTBS firepix for pre-2025 fires with a perimeter, else
     NASA FIRMS), clips to the task window ``[t_start, t_end]`` widened by half a
-    FEDS step (:func:`_frp_window`; all times UTC), and applies the VIIRS
-    day/night overpass filter (on the ``DNFlag``, which is correct regardless of
-    clock hour). Shared by the splatted FRP layers (:func:`process_frp`) and the
-    point-max ``fireline_max_frp`` input (:func:`process_fireline_frp_points`).
+    FEDS step (:func:`_frp_window`; all times UTC), and partitions day/night
+    overpasses via the FEDS half-day step hour (firepix) or local solar time
+    (FIRMS), avoiding high-latitude polar-day ``DNFlag`` leakage. Shared by the
+    splatted FRP layers (:func:`process_frp`) and the point-max
+    ``fireline_max_frp`` input (:func:`process_fireline_frp_points`).
 
     Returns a DataFrame with columns ``[Lat, Lon, FRP, Confidence, DNFlag, t, ...]``.
     """
@@ -772,8 +908,26 @@ def _load_frp_points(
         t_lo, t_hi = _frp_window(task_info)
         df = df[(df["t"] >= t_lo) & (df["t"] <= t_hi)].copy()
     if time_of_day in ('day', 'night') and not df.empty:
-        flag = "D" if time_of_day == 'day' else "N"
-        df = df[df["DNFlag"].astype(str).str.upper().str.startswith(flag)].copy()
+        if "FedsStep" in df.columns:
+            # Firepix: partition by the FEDS half-day step label (00:00 night,
+            # 12:00 day). Identical to DNFlag on CONUS; prevents Alaska polar-day
+            # night detections flagged 'D' from leaking into daytime frames.
+            df = df[df["FedsStep"] == time_of_day].copy()
+        else:
+            # FIRMS: partition by local solar time centered on the nominal VIIRS
+            # overpasses (day = [07:30, 19:30), night = [19:30, 07:30) local solar)
+            # so high-latitude midnight-sun passes stay separated into day/night.
+            lon = _frp_longitude(task_info, cache_dir)
+            local_hour = (
+                df["t"].dt.hour
+                + df["t"].dt.minute / 60.0
+                + df["t"].dt.second / 3600.0
+                + lon / 15.0
+            ) % 24.0
+            day_start = FEDS_OVERPASS_HOURS + 6.0   # 07:30 local solar
+            day_end = FEDS_OVERPASS_HOURS + 18.0    # 19:30 local solar
+            is_day = (local_hour >= day_start) & (local_hour < day_end)
+            df = df[is_day if time_of_day == 'day' else ~is_day].copy()
     log.info(f"Loaded {len(df)} FRP points ({time_of_day}) for {task_info.event_id}")
     return df
 
@@ -798,8 +952,10 @@ def process_frp(
         left *unmasked* (``perimeter_masked=False`` in the metadata), so the layer
         is still produced when the FEDS archive is absent.
 
-    Rasterization uses a mass-preserving Gaussian splat (see
-    :func:`_gaussian_splat_rasterize`).
+    Rasterization uses a mass-preserving Gaussian splat confined to the
+    perimeter (see :func:`_gaussian_splat_rasterize`). FIRMS detections from
+    several satellites are averaged, not added, so a frame is comparable with the
+    S-NPP-only firepix years (:func:`_satellites_per_overpass`).
 
     Args:
         task_info: Task configuration (event details, grid, time window).
@@ -866,13 +1022,24 @@ def process_frp(
         log.info(f"Total fire points: {n_points}")
 
     # Build note dictionary
+    use_firepix = masked and task_info.year < 2025
+    if use_firepix:
+        frp_sources = ["FEDS25MTBS_firepix"]
+    elif _firms_map_key() is not None:
+        frp_sources = list(FIRMS_API_SOURCES)
+    else:
+        frp_sources = list(FIRMS_FILES)
     note: dict = {
         "event_id": task_info.event_id,
         "year": task_info.year,
         "n_points": n_points,
         "time_interval_hours": time_interval_hours,
         "rasterization_method": "gaussian_splatting_mass_preserving",
+        "satellite_aggregation": "single_satellite" if use_firepix else "mean_over_satellites",
         "perimeter_masked": masked,
+        "frp_source_kind": "firepix" if use_firepix else "firms",
+        "sources": frp_sources,
+        "day_night_method": "feds_step_hour" if use_firepix else "local_solar_time",
     }
     if observation_time:
         note["observation_time"] = observation_time
@@ -912,36 +1079,36 @@ def process_frp(
 def process_fireline_frp_points(
     task_info: ProcessingTask,
     perimeter_data: Optional[DataLayer] = None,
-    time_of_day: Literal['all', 'day', 'night'] = 'day',
-    time_interval_hours: int = 24,
     firms_dir: str = DEFAULT_FIRMS_DIR,
     firepix_dir: str = DEFAULT_FIREPIX_DIR,
     cache_dir: str = CACHE_DIR,
 ) -> DataLayer:
     """Per-pixel max raw FRP (MW) time series used as the ``fireline_max_frp`` source.
 
-    Loads the same day-overpass points and applies the same perimeter masking as the
-    splatted :func:`process_frp` layers, but keeps each detection's raw FRP at its grid
-    cell (max on collision) instead of mass-preservingly splatting it, so the values stay
-    true MW intensities for the nearby-max query in
-    :func:`firedataforge.sources.feds.process_fireline_max_frp`.
+    One raster per overpass, day and night, split exactly as ``frp_daytime`` and
+    ``frp_nighttime`` and stamped on the same grid as the fireline frames, so each
+    frame can take the FRP of its own overpass. Same points and perimeters as the
+    splatted :func:`process_frp` layers, but each detection keeps its raw FRP at its
+    grid cell (max on collision), so the values stay true MW intensities for the
+    nearby-max query in :func:`firedataforge.sources.feds.process_fireline_max_frp`.
 
     Returns a DataLayer named ``frp_points_max`` (not persisted as an output layer).
     """
-    df = _load_frp_points(task_info, perimeter_data, time_of_day, firms_dir,
-                          firepix_dir, cache_dir=cache_dir)
-    if df.empty:
-        return DataLayer(name="frp_points_max", data=[], timestamps=[],
-                         source="VIIRS Active Fire (per-pixel max)",
-                         native_resolution=375, unit="MW")
     if perimeter_data is not None:
         perimeter_masks, perimeter_timestamps = _get_perimeter_masks_from_data(perimeter_data)
     else:
         perimeter_masks, perimeter_timestamps = [], []
-    rasters, timestamps = _rasterize_fire_points(
-        df, task_info, perimeter_masks, perimeter_timestamps,
-        time_interval_hours, point_max=True, time_of_day=time_of_day,
-        lon=_frp_longitude(task_info, cache_dir))
-    return DataLayer(name="frp_points_max", data=rasters, timestamps=timestamps,
+    lon = _frp_longitude(task_info, cache_dir)
+    frames: list[tuple[datetime, np.ndarray]] = []
+    for time_of_day in ('day', 'night'):
+        df = _load_frp_points(task_info, perimeter_data, time_of_day, firms_dir,
+                              firepix_dir, cache_dir=cache_dir)
+        rasters, timestamps = _rasterize_fire_points(
+            df, task_info, perimeter_masks, perimeter_timestamps,
+            time_interval_hours=24, point_max=True, time_of_day=time_of_day, lon=lon)
+        frames.extend(zip(timestamps, rasters))
+    frames.sort(key=lambda frame: frame[0])
+    return DataLayer(name="frp_points_max", data=[raster for _, raster in frames],
+                     timestamps=[stamp for stamp, _ in frames],
                      source="VIIRS Active Fire (per-pixel max)",
                      native_resolution=375, unit="MW")

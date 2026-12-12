@@ -1,12 +1,12 @@
-"""Google Earth Engine layers: 3DEP, LANDFIRE, GBA, WorldCover, LAI,
-Sentinel-2 mosaic, and the derived terrain RGB."""
+"""Google Earth Engine layers: 3DEP, GBA, WorldCover, LAI, Sentinel-2 mosaic,
+and the derived terrain RGB."""
 
 import logging
 import math
 import os
 from dataclasses import replace
 from datetime import timedelta
-from typing import Literal
+from typing import Literal, Optional
 
 import ee
 import geemap
@@ -155,7 +155,8 @@ def download_gee_task(
     dataset_name: str,
     imagecollection: str | list[ee.Image],
     band: str,
-    resample: Literal['nearest', 'bilinear', 'bicubic'] = 'bilinear'
+    resample: Literal['nearest', 'bilinear', 'bicubic'] = 'bilinear',
+    source_label: Optional[str] = None,
 ) -> DataLayer:
     """Download data from a Google Earth Engine ImageCollection.
     
@@ -165,6 +166,9 @@ def download_gee_task(
         imagecollection: GEE ImageCollection path or list of ee.Image objects.
         band: Band name to extract.
         resample: Resampling method ('nearest', 'bilinear', or 'bicubic').
+        source_label: Optional human-readable source identifier (used when
+            ``imagecollection`` is a list of ``ee.Image`` objects so metadata
+            never records raw Python ``repr`` strings).
     
     Returns:
         DataLayer containing the downloaded array.
@@ -180,15 +184,20 @@ def download_gee_task(
 
     _ensure_ee_initialized()
 
-    roi = ee.Geometry.Rectangle(task_info.bounds, task_info.crs, False)
-    collection = ee.ImageCollection(imagecollection).filterBounds(roi)
+    label = source_label or (
+        imagecollection
+        if isinstance(imagecollection, str)
+        else f"{len(imagecollection)} ee.Image assets"
+    )
 
-    # Handle case where imagecollection is already a list of images
+    roi = ee.Geometry.Rectangle(task_info.bounds, task_info.crs, False)
     if isinstance(imagecollection, list):
         collection = ee.ImageCollection(imagecollection)
+    else:
+        collection = ee.ImageCollection(imagecollection).filterBounds(roi)
 
     if collection.size().getInfo() == 0:
-        error_msg = (f"The requested ROI is outside the coverage of {imagecollection}. "
+        error_msg = (f"The requested ROI is outside the coverage of {label}. "
                      f"Images found: 0. Bounds: {task_info.bounds}")
         raise ValueError(error_msg)
 
@@ -205,7 +214,7 @@ def download_gee_task(
         name=dataset_name,
         data=[data_array],
         timestamps=[task_info.t_start],
-        source=f"Google Earth Engine: {imagecollection}",
+        source=f"Google Earth Engine: {label}",
     )
 
 
@@ -252,10 +261,6 @@ def _dem_image(task_info: ProcessingTask) -> tuple[ee.Image, dict]:
         native_proj = collection.first().select('elevation').projection()
         images.append(collection.mosaic().select('elevation')
                       .setDefaultProjection(native_proj).resample('bilinear'))
-    finest_proj = used[0][2].first().select('elevation').projection()
-    # ImageCollection.mosaic() puts the last image on top: coarsest first.
-    dem = ee.ImageCollection(images[::-1]).mosaic().rename('elevation') \
-        .setDefaultProjection(finest_proj)
 
     masks = ee.Image.cat([img.mask().gt(0).rename(f"s{i}") for i, img in enumerate(images)])
     fractions = masks.reduceRegion(
@@ -263,12 +268,33 @@ def _dem_image(task_info: ProcessingTask) -> tuple[ee.Image, dict]:
         maxPixels=int(1e10), bestEffort=True).getInfo() or {}
     coverage = {path: round(float(fractions.get(f"s{i}") or 0.0), 4)
                 for i, (path, _, _) in enumerate(used)}
-    if len(used) > 1 or used[0][0] != DEM_SOURCES[0][0]:
+
+    # Drop candidate collections whose tile footprints intersect the ROI box
+    # without contributing any valid pixels (otherwise 1 m metadata and default
+    # projection would be stamped onto a purely 10 m DEM).
+    active = [
+        (path, res, col, img)
+        for (path, res, col), img in zip(used, images)
+        if coverage.get(path, 0.0) > 0.0
+    ]
+    if not active:
+        raise ValueError(
+            f"No USGS 3DEP DEM has valid elevation pixels in the ROI "
+            f"(coverage={coverage}). Bounds: {task_info.bounds}"
+        )
+
+    finest_proj = active[0][2].first().select('elevation').projection()
+    active_images = [img for _, _, _, img in active]
+    # ImageCollection.mosaic() puts the last image on top: coarsest first.
+    dem = ee.ImageCollection(active_images[::-1]).mosaic().rename('elevation') \
+        .setDefaultProjection(finest_proj)
+
+    if len(active) > 1 or active[0][0] != DEM_SOURCES[0][0]:
         log.info(f"3DEP coverage of {task_info.event_id}: {coverage}")
     return dem, {
-        'sources': [path for path, _, _ in used],
+        'sources': [path for path, _, _, _ in active],
         'coverage': coverage,
-        'native_resolution': used[0][1],
+        'native_resolution': active[0][1],
     }
 
 
@@ -300,49 +326,6 @@ def download_usgs(task_info: ProcessingTask) -> DataLayer:
         unit="m",
         note={'dem_sources': info['sources'], 'dem_coverage': info['coverage']},
     )
-
-
-def download_landfire(task_info: ProcessingTask) -> list[DataLayer]:
-    """Download LANDFIRE fuel data (Canopy Bulk Density and Canopy Cover).
-    
-    Args:
-        task_info: Task configuration with bounds and resolution.
-    
-    Returns:
-        List of DataLayer for CBD and CC layers.
-    """
-    log.info(f"Downloading LANDFIRE data for event_id: {task_info.event_id}")
-    payload = []
-
-    data = download_gee_task(
-        task_info,
-        dataset_name="canopy_bulk_density",
-        band="CBD",
-        imagecollection="projects/sat-io/open-datasets/landfire/FUEL/CBD",
-        resample='bilinear',
-    )
-    payload.append(replace(
-        data,
-        data=[np.around(data.data[0]).astype(np.int16)],
-        native_resolution=30,
-        unit="100kg/m^3",
-    ))
-
-    data = download_gee_task(
-        task_info,
-        dataset_name="canopy_cover",
-        band="CC",
-        imagecollection="projects/sat-io/open-datasets/landfire/FUEL/CC",
-        resample='bilinear',
-    )
-    payload.append(replace(
-        data,
-        data=[np.around(data.data[0]).astype(np.int16)],
-        native_resolution=30,
-        unit="%",
-    ))
-
-    return payload
 
 
 def _format_lat_lon_string(val: int, is_lon: bool) -> str:
@@ -435,29 +418,41 @@ def download_building_height(task_info: ProcessingTask) -> DataLayer:
 
     transformer = Transformer.from_crs(
         task_info.crs, "EPSG:4326", always_xy=True)
-    minx, miny = transformer.transform(
-        task_info.bounds[0], task_info.bounds[1])
-    maxx, maxy = transformer.transform(
-        task_info.bounds[2], task_info.bounds[3])
-    latlon_bounds = (minx, miny, maxx, maxy)
+    latlon_bounds = transformer.transform_bounds(*task_info.bounds, densify_pts=21)
 
     # Determine which tiles we need
     tile_paths = _get_gba_tile_ids(latlon_bounds)
     log.info(f"Identified GBA tiles: {tile_paths}")
 
-    # Load and merge tile collections
+    # Load and merge tile collections; verify asset existence when possible so
+    # an absent ocean/remote tile does not fail the whole layer at getInfo time.
     collection = None
+    loaded_tiles: list[str] = []
+    missing_tiles: list[str] = []
+    get_asset = getattr(getattr(ee, "data", None), "getAsset", None)
     for path in tile_paths:
+        if callable(get_asset):
+            try:
+                get_asset(path)
+            except Exception as e:
+                msg = str(e).lower()
+                if "not found" in msg or "does not exist" in msg:
+                    log.warning(f"GBA tile asset absent: {path}")
+                    missing_tiles.append(path)
+                    continue
+                raise
         try:
             col = ee.FeatureCollection(path)
             if collection is None:
                 collection = col
             else:
                 collection = collection.merge(col)
+            loaded_tiles.append(path)
         except Exception as e:
             log.warning(
                 f"Could not load GBA tile: {path}. Error: {e}"
             )
+            missing_tiles.append(path)
 
     if collection is None:
         raise ValueError(
@@ -469,16 +464,37 @@ def download_building_height(task_info: ProcessingTask) -> DataLayer:
     # are dominated by this reconstruction artifact rather than real low buildings,
     # so dropping them (and null heights) removes a uniform background bias without
     # losing genuine structures.
+    height_threshold_m = 3.971
     clipped = collection.filterBounds(roi)
     clipped = clipped.filter(
         ee.Filter.And(
             ee.Filter.neq('height', None),
-            ee.Filter.gt('height', 3.971)
+            ee.Filter.gt('height', height_threshold_m)
         )
     )
 
     count = clipped.size().getInfo()
     log.info(f"Buildings in region: {count}")
+
+    note = {
+        'aggregation': 'area-weighted average',
+        'n_buildings': int(count),
+        'height_threshold_m': height_threshold_m,
+        'tiles': loaded_tiles,
+        'missing_tiles': missing_tiles if missing_tiles else None,
+    }
+    if count == 0:
+        # Short-circuit empty collections so we never invoke reduceToImage on 0
+        # features (common in wilderness / Alaska fires).
+        return DataLayer(
+            name=dataset_name,
+            data=[np.zeros(task_info.shape, dtype=np.float32)],
+            timestamps=[task_info.t_start],
+            source=f"Global Building Atlas (Tiles: {len(loaded_tiles)})",
+            native_resolution=3,
+            unit="m",
+            note=note,
+        )
 
     # Compute area-weighted average height
     def add_weighted_height(feature):
@@ -517,10 +533,10 @@ def download_building_height(task_info: ProcessingTask) -> DataLayer:
         name=dataset_name,
         data=[data_array],
         timestamps=[task_info.t_start],
-        source=f"Global Building Atlas (Tiles: {len(tile_paths)})",
+        source=f"Global Building Atlas (Tiles: {len(loaded_tiles)})",
         native_resolution=3,
         unit="m",
-        note={'aggregation': 'area-weighted average'},
+        note=note,
     )
 
 
@@ -616,7 +632,8 @@ def download_tc(task_info: ProcessingTask) -> DataLayer:
         dataset_name="lai",
         imagecollection=image_list,
         band="lai",
-        resample='bilinear'
+        resample='bilinear',
+        source_label=f"{ASSET_ROOT}LAI_Grid_30deg_*_2020-07-02",
     )
 
     # The source asset stores LAI scaled by 10 (integer 0-~80); divide to recover
@@ -633,62 +650,69 @@ def download_tc(task_info: ProcessingTask) -> DataLayer:
 # Satellite Imagery Functions
 # =============================================================================
 
+# Sentinel-2 scene-classification (SCL) classes dropped per pixel: cloud shadow,
+# medium/high-probability cloud, thin cirrus, snow/ice.
+S2_MASKED_SCL = (3, 8, 9, 10, 11)
+
+
 def download_sentinel2_rgb(task_info: ProcessingTask) -> DataLayer:
-    """Download sentinel2_rgb imagery (RGB) from the Sentinel-2 L2A Cloudless Mosaic.
-    
-    Builds a cloud-free RGB composite from the Copernicus Sentinel-2 Surface
-    Reflectance (L2A) Harmonized collection at 10m native resolution by
-    filtering low-cloud scenes around the fire start date and taking the
-    per-pixel median.
-    
+    """Download a pre-fire Sentinel-2 L2A true-color composite.
+
+    Per-pixel median of the clear observations (cloud, shadow and snow masked
+    with the SCL band) in the 180 days before ignition. Pixels with no clear
+    view in that window take the median of the clear observations in the 365
+    days before ignition, then of all observations in those 365 days. No scene
+    from the ignition date onwards is used, so the burn scar never shows.
+
     Args:
         task_info: Task configuration with bounds and resolution.
-    
+
     Returns:
         DataLayer containing RGB sentinel2_rgb imagery as (H, W, 3) array.
+
+    Raises:
+        LayerUnavailable: If no low-cloud scene exists in the year before
+            ignition (fires before ~2016).
     """
-    log.info(f"Downloading Sentinel-2 L2A cloudless mosaic for event_id: {task_info.event_id}")
+    log.info(f"Downloading pre-fire Sentinel-2 L2A mosaic for event_id: {task_info.event_id}")
     _ensure_ee_initialized()
-    
+
     roi = ee.Geometry.Rectangle(task_info.bounds, task_info.crs, False)
     native_res = 10
-    source = "Copernicus Sentinel-2 L2A Cloudless Mosaic"
-    
-    # Get cloud-free imagery around fire start date
-    start_date = task_info.t_start.strftime('%Y-%m-%d')
-    end_date = (task_info.t_start + timedelta(days=180)).strftime('%Y-%m-%d')
-    
-    s2 = ee.ImageCollection("COPERNICUS/S2_SR_HARMONIZED") \
+    ignition = task_info.ignition
+    # filterDate's end is exclusive: the ignition day itself is left out.
+    end, start, fallback_start = (
+        (ignition - timedelta(days=d)).strftime('%Y-%m-%d') for d in (0, 180, 365))
+
+    year_before = ee.ImageCollection("COPERNICUS/S2_SR_HARMONIZED") \
         .filterBounds(roi) \
-        .filterDate(start_date, end_date) \
-        .filter(ee.Filter.lt('CLOUDY_PIXEL_PERCENTAGE', 20)) \
-        .select(['B4', 'B3', 'B2'])  # RGB bands
-    
-    if s2.size().getInfo() == 0:
-        # Try a wider date range
-        start_date = f"{task_info.year}-01-01"
-        end_date = f"{task_info.year}-12-31"
-        s2 = ee.ImageCollection("COPERNICUS/S2_SR_HARMONIZED") \
-            .filterBounds(roi) \
-            .filterDate(start_date, end_date) \
-            .filter(ee.Filter.lt('CLOUDY_PIXEL_PERCENTAGE', 30)) \
-            .select(['B4', 'B3', 'B2'])
-
-    if s2.size().getInfo() == 0:
-        # No scene covers this event (e.g. pre-2015 fires predate Sentinel-2, or
-        # no sufficiently cloud-free scene exists). Skip cleanly rather than
-        # failing on the empty-collection median. Imported here to avoid a
-        # gee <-> pipeline import cycle.
-        from firedataforge.pipeline import LayerUnavailable
+        .filterDate(fallback_start, end) \
+        .filter(ee.Filter.lt('CLOUDY_PIXEL_PERCENTAGE', 30))
+    n_year = year_before.size().getInfo()
+    if n_year == 0:
+        from firedataforge.errors import LayerUnavailable
         raise LayerUnavailable(
-            f"No Sentinel-2 imagery for {task_info.event_id} ({task_info.year}); "
-            "the Sentinel-2 archive starts 2015"
+            f"No pre-fire Sentinel-2 imagery for {task_info.event_id} "
+            f"({fallback_start} to {end}); US coverage starts in 2015-2016"
         )
+    window = year_before.filterDate(start, end)
+    n_window = window.size().getInfo()
 
-    image = s2.median().rename(['R', 'G', 'B'])
+    rgb_bands = ['B4', 'B3', 'B2']
+
+    def keep_clear(img):
+        scl = img.select('SCL')
+        masked = ee.Image.cat([scl.eq(c) for c in S2_MASKED_SCL]).reduce(ee.Reducer.anyNonZero())
+        return img.select(rgb_bands).updateMask(masked.Not())
+
+    image = year_before.map(keep_clear).median().unmask(
+        year_before.select(rgb_bands).median())
+    if n_window:
+        image = window.map(keep_clear).median().unmask(image)
+    image = image.rename(['R', 'G', 'B'])
     # Scale Sentinel-2 values to 0-255 range (divide by 3000 for brighter visualization)
     image = image.divide(3000).multiply(255).clamp(0, 255)
-    
+
     # Download RGB bands
     rgb_data = []
     for band in ['R', 'G', 'B']:
@@ -698,20 +722,26 @@ def download_sentinel2_rgb(task_info: ProcessingTask) -> DataLayer:
         )
         data_array = _download_processed_image(band_image, task_info, band)
         rgb_data.append(data_array)
-    
+
     # Stack into (H, W, 3) array
     rgb_array = np.stack(rgb_data, axis=-1).astype(np.uint8)
-    
+
     log.info(f"✓ Downloaded sentinel2_rgb imagery: {rgb_array.shape}")
-    
+
     return DataLayer(
         name="sentinel2_rgb",
         data=[rgb_array],
         timestamps=[task_info.t_start],
-        source=source,
+        source="Copernicus Sentinel-2 L2A Cloudless Mosaic (pre-fire)",
         native_resolution=native_res,
         unit="RGB (0-255)",
-        note={'description': 'True color sentinel2_rgb imagery'},
+        note={
+            'description': 'Pre-fire true color median composite; cloud, shadow and snow masked',
+            'window': [start, end],
+            'n_scenes': n_window,
+            'fallback_window': [fallback_start, end],
+            'n_scenes_fallback': n_year,
+        },
     )
 
 

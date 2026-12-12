@@ -10,6 +10,7 @@ Open it as a notebook (the ``# %%`` cells) or just run it:
 """
 
 # %% Setup -- make `import firedataforge` work when run from anywhere in the repo.
+import json
 import os
 import sys
 
@@ -20,45 +21,130 @@ import firedataforge as fdf
 
 OUTPUT_DIR = sys.argv[1] if len(sys.argv) > 1 else "output"
 
-# Static, single-frame layers that stack cleanly into a feature tensor.
+# Static, single-frame task-grid layers with a fixed channel order across events.
+# (Coarser ~500 m HRRR weather layers sit on a different grid and should be
+# loaded separately or resampled explicitly.)
 CHANNELS = ["elevation", "canopy_bulk_density", "canopy_cover", "building_height",
-            "landcover", "lai", "r2", "u10", "v10"]
+            "landcover", "lai"]
 
 
-# %% Stack one event's static layers into (C, H, W) + their names.
+def _task_grid_shape(event_dir):
+    """Return the event's primary ``(H, W)`` grid shape from coordinates/task_info."""
+    coords_path = fdf.resolve_path(os.path.join(event_dir, f"coordinates{fdf.DATA_EXT}"))
+    if os.path.exists(coords_path):
+        georef = fdf.load_numpy(coords_path).georeference
+        if georef is not None:
+            return tuple(georef.shape)
+    ti_path = fdf.resolve_path(os.path.join(event_dir, f"task_info{fdf.DATA_EXT}"))
+    if os.path.exists(ti_path):
+        ti = fdf.load_numpy(ti_path)
+        if ti.data and isinstance(ti.data[0], dict) and "shape" in ti.data[0]:
+            return tuple(ti.data[0]["shape"])
+    return None
+
+
+from firedataforge.pipeline import LAYER_ALIASES
+
+
+def _read_summary(event_dir):
+    """Return parsed ``task_summary.json`` dict if present, else ``None``."""
+    summ_path = os.path.join(event_dir, "task_summary.json")
+    if not os.path.isfile(summ_path):
+        return None
+    try:
+        with open(summ_path) as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _channel_is_valid_in_summary(name, summary):
+    """False when ``task_summary.json`` explicitly marks ``name`` failed/skipped/stale."""
+    if not summary:
+        return True
+    layers = summary.get("layers")
+    if not isinstance(layers, dict):
+        return True
+    key = LAYER_ALIASES.get(name, name)
+    entry = layers.get(key)
+    if not isinstance(entry, dict):
+        return True
+    if entry.get("status") != "ok":
+        return False
+    stale = entry.get("stale_files") or []
+    if f"{name}{fdf.DATA_EXT}" in stale or f"{name}.npy" in stale:
+        return False
+    return True
+
+
+def _is_valid_event_dir(event_dir, channels=CHANNELS):
+    """True if ``event_dir`` is a non-excluded event that :func:`load_event_stack` can load."""
+    summary = _read_summary(event_dir)
+    if summary and summary.get("status") in ("excluded", "error"):
+        return False
+    try:
+        load_event_stack(event_dir, channels=channels)
+        return True
+    except FileNotFoundError:
+        return False
+
+
+# %% Stack one event's static layers into a fixed-order (C, H, W) tensor + availability mask.
 def load_event_stack(event_dir, channels=CHANNELS):
-    """Stack the available static layers of one event into ``(C, H, W)`` + names.
+    """Stack ``channels`` onto the event's task grid in fixed channel order.
 
-    Missing layers are skipped (the pipeline is fail-soft, so not every event has
-    every layer), and layers that don't share the dominant grid -- e.g. the coarse
-    wind fields -- are dropped so the stack stays rectangular.
+    Every event produces the exact same channel count and ordering: missing,
+    failed/stale (per ``task_summary.json``), or non-task-grid layers are filled
+    with ``NaN`` and flagged ``False`` in the returned boolean ``present`` mask
+    so downstream batches never shift channel identities.
     """
-    arrays, names = [], []
+    shape = _task_grid_shape(event_dir)
+    if shape is None:
+        raise FileNotFoundError(f"no grid descriptors (coordinates/task_info) in {event_dir}")
+    summary = _read_summary(event_dir)
+
+    arrays = []
+    present = []
     for name in channels:
-        path = fdf.resolve_path(os.path.join(event_dir, f"{name}{fdf.DATA_EXT}"))
-        if not os.path.exists(path):
+        if not _channel_is_valid_in_summary(name, summary):
+            arrays.append(np.full(shape, np.nan, dtype=np.float32))
+            present.append(False)
             continue
-        frame = np.asarray(fdf.load_numpy(path).data[0], np.float32)
-        if frame.ndim == 2:
-            arrays.append(frame)
-            names.append(name)
-    if not arrays:
+        path = fdf.resolve_path(os.path.join(event_dir, f"{name}{fdf.DATA_EXT}"))
+        if os.path.exists(path):
+            layer = fdf.load_numpy(path)
+            if layer.data:
+                frame = np.asarray(layer.data[0], np.float32)
+                if frame.ndim == 2 and frame.shape == shape:
+                    arrays.append(frame)
+                    present.append(True)
+                    continue
+        arrays.append(np.full(shape, np.nan, dtype=np.float32))
+        present.append(False)
+
+    if not any(present):
         raise FileNotFoundError(f"no stackable layers in {event_dir}")
-    shape = arrays[0].shape  # the first (full-resolution) layer sets the grid
-    keep = [(a, n) for a, n in zip(arrays, names) if a.shape == shape]
-    arrays, names = [a for a, _ in keep], [n for _, n in keep]
-    return np.stack(arrays), names
+    return np.stack(arrays), list(channels), np.array(present, dtype=bool)
 
 
-# %% Try it on the first event we can find.
-events = sorted(d for d in os.listdir(OUTPUT_DIR)
-                if os.path.isdir(os.path.join(OUTPUT_DIR, d)))
-print(f"{len(events)} event(s) under {OUTPUT_DIR}/: {events}")
+# %% Try it on the first valid event we can find.
+if not os.path.isdir(OUTPUT_DIR):
+    raise SystemExit(f"Output directory not found: {OUTPUT_DIR}")
 
-stack, names = load_event_stack(os.path.join(OUTPUT_DIR, events[0]))
+events = sorted(
+    d for d in os.listdir(OUTPUT_DIR)
+    if os.path.isdir(os.path.join(OUTPUT_DIR, d))
+    and _is_valid_event_dir(os.path.join(OUTPUT_DIR, d))
+)
+print(f"{len(events)} valid event(s) under {OUTPUT_DIR}/: {events}")
+if not events:
+    raise SystemExit(f"No valid event directories with raster layers found under {OUTPUT_DIR}/")
+
+stack, names, present = load_event_stack(os.path.join(OUTPUT_DIR, events[0]))
 print(f"\nevent      : {events[0]}")
 print(f"stacked    : {stack.shape}  (C, H, W)")
-print(f"channels   : {names}")
+print(f"channels   : {[n for n, ok in zip(names, present) if ok]} (present {int(present.sum())}/{len(names)})")
 print(f"value range: {np.nanmin(stack):.2f} .. {np.nanmax(stack):.2f}")
 
 
@@ -73,23 +159,31 @@ except ImportError:
 
 
 class FireEventDataset(Dataset):
-    """Yields ``(features, event_id)`` for every processed event under ``output_dir``."""
+    """Yields ``(features, present_mask, event_id)`` for every valid event under ``output_dir``."""
 
     def __init__(self, output_dir, channels=CHANNELS):
-        self.dirs = [os.path.join(output_dir, e) for e in sorted(os.listdir(output_dir))
-                     if os.path.isdir(os.path.join(output_dir, e))]
-        self.channels = channels
+        self.channels = list(channels)
+        self.dirs = [
+            os.path.join(output_dir, e) for e in sorted(os.listdir(output_dir))
+            if os.path.isdir(os.path.join(output_dir, e))
+            and _is_valid_event_dir(os.path.join(output_dir, e), self.channels)
+        ]
 
     def __len__(self):
         return len(self.dirs)
 
     def __getitem__(self, idx):
-        features, _ = load_event_stack(self.dirs[idx], self.channels)
-        return torch.from_numpy(features), os.path.basename(self.dirs[idx])
+        features, _, mask = load_event_stack(self.dirs[idx], self.channels)
+        return (
+            torch.from_numpy(features),
+            torch.from_numpy(mask),
+            os.path.basename(self.dirs[idx]),
+        )
 
 
 dataset = FireEventDataset(OUTPUT_DIR)
-features, event_id = dataset[0]
+features, mask, event_id = dataset[0]
 print(f"\nDataset of {len(dataset)} event(s)")
-print(f"sample 0   : {tuple(features.shape)} {features.dtype} tensor for event {event_id}")
+print(f"sample 0   : {tuple(features.shape)} {features.dtype} tensor for event {event_id} "
+      f"({int(mask.sum())}/{len(mask)} channels present)")
 # To batch across events, crop them to a common (H, W) first -- grids differ per fire.

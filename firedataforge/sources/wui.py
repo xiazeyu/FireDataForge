@@ -5,6 +5,7 @@ import math
 import os
 import shutil
 import struct
+import tempfile
 import urllib.error
 import urllib.request
 import zlib
@@ -17,7 +18,9 @@ from rasterio.enums import Resampling
 from rasterio.transform import from_origin
 from tqdm import tqdm
 
-from firedataforge.constants import CACHE_DIR, DATASETS_DIR, GLOBALWUI_CACHE_NAME
+from firedataforge.constants import (
+    CACHE_DIR, DATASETS_DIR, GLOBALWUI_CACHE_NAME, _apply_default_mode,
+)
 from firedataforge.progress import download_to_file
 from firedataforge.schemas import DataLayer, ProcessingTask
 
@@ -25,6 +28,7 @@ log = logging.getLogger(__name__)
 
 
 GLOBAL_WUI_CLASSES = {
+    0: "Water / No Data",
     1: "Forest/Shrub/Wetland Intermix WUI",
     2: "Forest/Shrub/Wetland Interface WUI",
     3: "Grassland Intermix WUI",
@@ -33,6 +37,7 @@ GLOBAL_WUI_CLASSES = {
     6: "Non-WUI: Grassland",
     7: "Non-WUI: Urban",
     8: "Non-WUI: Other",
+    255: "No Data / Missing Tile",
 }
 
 # User-managed full archive (optional pre-staged download) vs the software cache
@@ -137,11 +142,19 @@ def _stream_globalwui_tile(tile_id: str, dest_path: str) -> bool:
 
     method, csize, loff = entries[entry_name]
     raw = _stream_zip_entry(GLOBALWUI_ZIP_URL, method, csize, loff)
-    os.makedirs(os.path.dirname(dest_path), exist_ok=True)
-    tmp_path = dest_path + ".part"
-    with open(tmp_path, "wb") as f:
-        f.write(raw)
-    os.replace(tmp_path, dest_path)
+    parent = os.path.dirname(dest_path) or "."
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(
+        dir=parent, prefix=f".{os.path.basename(dest_path)}.", suffix=".part"
+    )
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(raw)
+        _apply_default_mode(tmp_path)
+        os.replace(tmp_path, dest_path)
+    finally:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
     return True
 
 
@@ -218,28 +231,11 @@ def _get_equi7_tiles_for_bounds(
     """
     equi7_params = _get_equi7_tile_params()
     
-    # Transform bounds to EQUI7 projection
+    # Transform bounds to EQUI7 projection using densified edges
     transformer = Transformer.from_crs(source_crs, equi7_params['crs'], always_xy=True)
-    
-    # Transform all corners to handle projection distortion
-    minx, miny, maxx, maxy = bounds
-    corners = [
-        (minx, miny), (minx, maxy),
-        (maxx, miny), (maxx, maxy),
-    ]
-    
-    transformed_x = []
-    transformed_y = []
-    for x, y in corners:
-        tx, ty = transformer.transform(x, y)
-        transformed_x.append(tx)
-        transformed_y.append(ty)
-    
-    # Get bounding box in EQUI7 coordinates
-    equi7_minx = min(transformed_x)
-    equi7_miny = min(transformed_y)
-    equi7_maxx = max(transformed_x)
-    equi7_maxy = max(transformed_y)
+    equi7_minx, equi7_miny, equi7_maxx, equi7_maxy = transformer.transform_bounds(
+        *bounds, densify_pts=21
+    )
     
     # Calculate tile indices
     tile_size = equi7_params['tile_size']
@@ -315,18 +311,15 @@ def download_globalwui(
             tile_path = cache_path
         else:
             # Stream the tile out of the remote archive into the cache.
+            # Return False = tile genuinely absent from NA.zip (e.g. ocean);
+            # let network / stream exceptions propagate so pipeline retries.
             tile_path = cache_path
-            try:
-                log.info(f"Streaming Global WUI tile {tile_id} from remote archive...")
-                if not _stream_globalwui_tile(tile_id, tile_path):
-                    log.warning(
-                        f"Tile {tile_id} not in remote WUI archive "
-                        f"(may be outside North America / WUI coverage)"
-                    )
-                    missing_tiles.append(tile_id)
-                    continue
-            except Exception as e:
-                log.warning(f"Failed to stream WUI tile {tile_id}: {e}")
+            log.info(f"Streaming Global WUI tile {tile_id} from remote archive...")
+            if not _stream_globalwui_tile(tile_id, tile_path):
+                log.warning(
+                    f"Tile {tile_id} not in remote WUI archive "
+                    f"(may be outside North America / WUI coverage)"
+                )
                 missing_tiles.append(tile_id)
                 continue
 

@@ -669,8 +669,9 @@ def process_fireline_max_frp(
     that dilated region, and assigns it uniformly to every pixel of that
     segment.  Different segments receive independent max-FRP values.
     Pixels outside the fireline mask are set to zero. Each fireline frame uses
-    the latest FRP raster from its own FEDS step or earlier (never a later
-    overpass); a frame with no such raster is all zeros.
+    the FRP of its own overpass: day frames get day FRP, night frames night FRP.
+    If that overpass has no detection, it uses the latest earlier one, never a
+    later one; a frame with no such raster is all zeros.
 
     Args:
         task_info: Task configuration with grid parameters.

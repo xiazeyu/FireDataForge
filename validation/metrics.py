@@ -47,10 +47,16 @@ def _task_from_event(event_dir: str):
         return None
 
 
-# Native-resolution source for each validatable layer: (band, GEE collection id).
+# Native-resolution source(s) for each validatable layer: (band, tuple of GEE collection ids, finest first).
 _NATIVE_SOURCES = {
-    "landcover": ("Map", "ESA/WorldCover/v200"),   # categorical, 10 m native
-    "elevation": ("elevation", "USGS/3DEP/1m"),    # continuous, 1 m native
+    "landcover": ("Map", ("ESA/WorldCover/v200",)),
+    "elevation": ("elevation", ("USGS/3DEP/1m", "USGS/3DEP/10m_collection")),
+}
+
+# Valid non-NoData class codes per categorical layer (excludes 0 NoData and 255 missing tile).
+_VALID_CATEGORIES = {
+    "landcover": (10, 20, 30, 40, 50, 60, 70, 80, 90, 95, 100),
+    "wui": (1, 2, 3, 4, 5, 6, 7, 8),
 }
 
 # Output-grid tile size (pixels) for fetching the native reference; bounds the
@@ -58,7 +64,7 @@ _NATIVE_SOURCES = {
 _GEE_TILE = 512
 
 
-def _native_reference(layer: str, georef, reducer: str):
+def _native_reference(layer: str, georef, reducer: str, layer_obj: Optional[DataLayer] = None):
     """Native-resolution source for ``layer`` aggregated onto ``georef``'s grid.
 
     Re-fetches the layer's native source over the event footprint and aggregates it
@@ -68,6 +74,10 @@ def _native_reference(layer: str, georef, reducer: str):
     native pixels, comparing it against the pipeline output (which point-samples the
     source through nearest/bilinear resampling) measures real resampling fidelity
     instead of being tautological.
+
+    For ``elevation``, mirrors the pipeline's 3DEP 1 m + 10 m mosaic provenance
+    (skipping empty collections instead of calling ``.first()`` on an empty
+    1 m collection in Alaska or gap regions).
 
     ``wui`` is dispatched to :func:`_wui_native_reference` (GlobalWUI raster tiles,
     not Earth Engine); ``landcover`` / ``elevation`` use the Earth Engine path below.
@@ -94,22 +104,33 @@ def _native_reference(layer: str, georef, reducer: str):
     except GEEProjectNotConfiguredError:
         return None
 
-    band, collection_id = _NATIVE_SOURCES[layer]
+    band, default_collections = _NATIVE_SOURCES[layer]
+    if layer == "elevation" and layer_obj is not None:
+        recorded = (layer_obj.note or {}).get("dem_sources")
+        collection_ids = tuple(recorded) if recorded else default_collections
+    else:
+        collection_ids = default_collections
+
     roi = ee.Geometry.Rectangle(list(georef.bounds), georef.crs, False)
-    collection = ee.ImageCollection(collection_id).filterBounds(roi)
-    native_proj = collection.first().select(band).projection()
     ee_reducer = ee.Reducer.mode() if reducer == "mode" else ee.Reducer.mean()
 
-    # reduceResolution must be immediately followed by reproject to the target grid.
-    # bestEffort lets GEE aggregate from an overview pyramid when reading the true
-    # native grid would blow Earth Engine's per-request reprojection cap (e.g. 1 m
-    # 3DEP over a multi-km footprint); a small maxPixels keeps the categorical
-    # majority exact (its native factor is tiny) while serving a stable mean for the
-    # fine continuous source.
-    image = (collection.mosaic().select(band)
-             .setDefaultProjection(native_proj)
-             .reduceResolution(reducer=ee_reducer, maxPixels=64, bestEffort=True)
-             .reproject(crs=georef.crs, scale=georef.resolution))
+    reduced_images = []
+    for cid in collection_ids:
+        col = ee.ImageCollection(cid).filterBounds(roi)
+        if not col.size().getInfo():
+            continue
+        native_proj = col.first().select(band).projection()
+        img = (col.mosaic().select(band)
+               .setDefaultProjection(native_proj)
+               .reduceResolution(reducer=ee_reducer, maxPixels=64, bestEffort=True)
+               .reproject(crs=georef.crs, scale=georef.resolution))
+        reduced_images.append(img)
+
+    if not reduced_images:
+        return None
+    # Mosaic coarsest-first so the finest available source sits on top.
+    image = (reduced_images[0] if len(reduced_images) == 1
+             else ee.ImageCollection(reduced_images[::-1]).mosaic().rename(band))
 
     # Fetch in tiles: a large footprint at native scale exceeds Earth Engine's
     # per-request reprojection cap, so pull the grid in blocks and stitch them.
@@ -287,6 +308,7 @@ def frp_conservation(event_dir: str) -> dict:
     try:
         from firedataforge.sources.frp import (
             _frp_window, _load_firepix_data, _load_firms_data, _rasterize_fire_points,
+            _satellites_per_overpass,
         )
     except ImportError:
         return {}
@@ -305,9 +327,13 @@ def frp_conservation(event_dir: str) -> dict:
     df = df[(df["t"] >= t_lo) & (df["t"] <= t_hi)]
     if df.empty:
         return {}
+    if "Satellite" in df.columns:
+        # FIRMS: the splat averages over satellites, so the reference must too.
+        df = df.assign(FRP=df["FRP"] / _satellites_per_overpass(df, df["Lon"].median()))
     point_sum = float(df["FRP"].sum())
     # Empty mask lists -> unmasked, isolating the splat from perimeter masking.
-    rasters, _ = _rasterize_fire_points(df, task, [], [])
+    rasters, _ = _rasterize_fire_points(
+        df.drop(columns="Satellite", errors="ignore"), task, [], [])
     raster_sum = float(sum(np.nansum(r) for r in rasters))
 
     # Independent oracle: the in-grid share of each detection's Gaussian mass.
@@ -351,14 +377,25 @@ def categorical_agreement(event_dir: str, layer: str = "landcover") -> dict:
     coords = _load(event_dir, "coordinates")
     if out is None or coords is None:
         return {}
-    ref = _native_reference(layer, coords.georeference, "mode")
+    ref = _native_reference(layer, coords.georeference, "mode", layer_obj=out)
     if ref is None:
         return {}  # no native reference available
     a = np.asarray(out.data[0]).ravel()
     b = np.asarray(ref).ravel()
-    # Overall accuracy: fraction of pixels where the pipeline class matches the
-    # majority-aggregated native class.
-    return {"overall_accuracy": float(np.mean(a == b)), "n": int(a.size)}
+    valid_codes = _VALID_CATEGORIES.get(layer)
+    if valid_codes is not None:
+        valid = np.isin(a, valid_codes) & np.isin(b, valid_codes)
+    else:
+        valid = np.isfinite(a) & np.isfinite(b) & (a != 255) & (b != 255)
+    n_valid = int(valid.sum())
+    if n_valid == 0:
+        return {}
+    # Overall accuracy over pixels valid in both pipeline output and reference.
+    return {
+        "overall_accuracy": float(np.mean(a[valid] == b[valid])),
+        "n": n_valid,
+        "coverage": float(n_valid / a.size) if a.size else 0.0,
+    }
 
 
 def continuous_rmse(event_dir: str, layer: str = "elevation") -> dict:
@@ -375,16 +412,20 @@ def continuous_rmse(event_dir: str, layer: str = "elevation") -> dict:
     coords = _load(event_dir, "coordinates")
     if out is None or coords is None:
         return {}
-    ref = _native_reference(layer, coords.georeference, "mean")
+    ref = _native_reference(layer, coords.georeference, "mean", layer_obj=out)
     if ref is None:
         return {}
     a = np.asarray(out.data[0], dtype=float)
     b = np.asarray(ref, dtype=float)
     mask = np.isfinite(a) & np.isfinite(b)
+    n_valid = int(mask.sum())
+    if n_valid == 0:
+        return {}
     diff = a[mask] - b[mask]
     return {"rmse": float(np.sqrt(np.mean(diff ** 2))),
             "mae": float(np.mean(np.abs(diff))),
-            "n": int(mask.sum())}
+            "n": n_valid,
+            "coverage": float(n_valid / a.size) if a.size else 0.0}
 
 
 def _phase_cross_shift(a, b):
@@ -392,13 +433,27 @@ def _phase_cross_shift(a, b):
 
     A windowed cross-power spectrum gives the integer peak; a parabolic fit on its
     neighbours refines it to sub-pixel. Shifts are wrapped into ``[-N/2, N/2)``.
+    Returns ``None`` when either array has insufficient finite overlap or zero
+    texture variance (constant/all-NaN inputs carry no registration signal).
     """
-    a = np.nan_to_num(np.asarray(a, float) - np.nanmean(a))
-    b = np.nan_to_num(np.asarray(b, float) - np.nanmean(b))
-    win = np.outer(np.hanning(a.shape[0]), np.hanning(a.shape[1]))  # suppress edges
-    fa, fb = np.fft.fft2(a * win), np.fft.fft2(b * win)
+    a_arr = np.asarray(a, float)
+    b_arr = np.asarray(b, float)
+    valid = np.isfinite(a_arr) & np.isfinite(b_arr)
+    if int(valid.sum()) < 16:
+        return None
+    if float(np.std(a_arr[valid])) < 1e-9 or float(np.std(b_arr[valid])) < 1e-9:
+        return None
+    a_z = np.where(valid, a_arr - float(np.mean(a_arr[valid])), 0.0)
+    b_z = np.where(valid, b_arr - float(np.mean(b_arr[valid])), 0.0)
+    win = np.outer(np.hanning(a_z.shape[0]), np.hanning(a_z.shape[1]))  # suppress edges
+    fa, fb = np.fft.fft2(a_z * win), np.fft.fft2(b_z * win)
     cross = fa * np.conj(fb)
+    if float(np.max(np.abs(cross))) < 1e-12:
+        return None
     corr = np.fft.ifft2(cross / (np.abs(cross) + 1e-12)).real
+    peak = float(np.max(corr))
+    if not np.isfinite(peak) or peak <= 1e-9:
+        return None
     pr, pc = (int(i) for i in np.unravel_index(np.argmax(corr), corr.shape))
     h, w = corr.shape
 
@@ -421,21 +476,24 @@ def registration_shift(event_dir: str, layer: str = "elevation") -> dict:
     trip. Uses ``elevation`` by default for its terrain texture.
 
     Returns ``{"shift_x_m", "shift_y_m", "shift_m"}`` or ``{}`` when no reference is
-    available.
+    available or when the inputs lack sufficient finite texture.
     """
     out = _load(event_dir, layer)
     coords = _load(event_dir, "coordinates")
     if out is None or coords is None:
         return {}
     georef = coords.georeference
-    ref = _native_reference(layer, georef, "mean")
+    ref = _native_reference(layer, georef, "mean", layer_obj=out)
     if ref is None:
         return {}
     a = np.asarray(out.data[0], float)
     b = np.asarray(ref, float)
     if a.shape != b.shape:
         return {}
-    sr, sc = _phase_cross_shift(a, b)
+    shift = _phase_cross_shift(a, b)
+    if shift is None:
+        return {}
+    sr, sc = shift
     res = georef.resolution
     return {"shift_x_m": float(sc * res), "shift_y_m": float(sr * res),
             "shift_m": float(np.hypot(sr, sc) * res)}

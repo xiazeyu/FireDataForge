@@ -14,28 +14,27 @@ from typing import Optional
 from firedataforge.constants import (
     DEFAULT_FIRELIST_CACHE, FEDS_CACHE_DIR, FEDS_DIR,
     FEDS_MTBS_FIRELIST_NAME, FEDS_MTBS_ZENODO_URL, FEDS_MTBS_ZIP_NAME,
+    _default_env_path, _load_env_early, _parse_env_file,
 )
 
 log = logging.getLogger(__name__)
 
 
-# Persist settings at the repo root (next to ``main.py``), one directory up from
-# this package, so ``.env`` sits where users expect it.
-ENV_PATH = os.path.join(
-    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".env"
-)
+ENV_PATH = _default_env_path(for_write=True)
 
 # Which credential / dependency unlocks which output features, so the wizard can
 # tell the user exactly what skipping a step would cost. Keep in sync with the
 # layer registry in ``process_single_fire`` and the README feature table.
 GEE_FEATURES = [
-    "elevation", "terrain_rgb", "canopy_bulk_density", "canopy_cover",
-    "building_height", "landcover", "lai", "sentinel2_rgb",
+    "elevation", "terrain_rgb", "building_height", "landcover", "lai",
+    "sentinel2_rgb",
 ]
 FIRMS_FEATURES = ["frp_daytime", "frp_nighttime"]
 FEDS_FEATURES = ["burn_perimeter", "fireline", "fireline_max_frp"]
 # Features that need no credentials at all (shown for reassurance).
-FREE_FEATURES = ["wui", "recent_burn", "r2", "u10", "v10"]
+FREE_FEATURES = [
+    "canopy_bulk_density", "canopy_cover", "wui", "recent_burn", "r2", "u10", "v10",
+]
 
 # Name/acreage lookup chain chosen in step [5/5], persisted in ``.env`` as a
 # comma-separated list of source keys in priority order.
@@ -67,32 +66,13 @@ def metadata_priority() -> list[str]:
     return order
 
 
-def _parse_env_file(path: str) -> dict[str, str]:
-    """Parse a ``.env`` file into a dict of KEY -> value (last wins)."""
-    data: dict[str, str] = {}
-    if not os.path.exists(path):
-        return data
-    with open(path, "r", encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            key, _, value = line.partition("=")
-            key = key.strip()
-            value = value.strip().strip('"').strip("'")
-            if key:
-                data[key] = value
-    return data
-
-
-def load_env(path: str = ENV_PATH) -> None:
+def load_env(path: Optional[str] = None) -> None:
     """Load values from ``path`` into ``os.environ`` without overriding existing.
 
     Safe to call multiple times and at import; the real environment always takes
     precedence over the persisted file.
     """
-    for key, value in _parse_env_file(path).items():
-        os.environ.setdefault(key, value)
+    _load_env_early(path)
 
 
 def ensure_ca_bundle() -> None:
@@ -123,11 +103,12 @@ def ensure_ca_bundle() -> None:
     os.environ.setdefault("REQUESTS_CA_BUNDLE", bundle)
 
 
-def set_env_var(key: str, value: str, path: str = ENV_PATH) -> None:
+def set_env_var(key: str, value: str, path: Optional[str] = None) -> None:
     """Upsert ``key=value`` into the ``.env`` file and the live environment."""
+    resolved = path if path is not None else _default_env_path(for_write=True)
     lines: list[str] = []
-    if os.path.exists(path):
-        with open(path, "r", encoding="utf-8") as f:
+    if os.path.exists(resolved):
+        with open(resolved, "r", encoding="utf-8") as f:
             lines = f.read().splitlines()
 
     out: list[str] = []
@@ -146,14 +127,16 @@ def set_env_var(key: str, value: str, path: str = ENV_PATH) -> None:
     if not found:
         out.append(f"{key}={value}")
 
-    with open(path, "w", encoding="utf-8") as f:
+    os.makedirs(os.path.dirname(os.path.abspath(resolved)) or ".", exist_ok=True)
+    with open(resolved, "w", encoding="utf-8") as f:
         f.write("\n".join(out).rstrip("\n") + "\n")
     os.environ[key] = value
 
 
-def is_first_run(path: str = ENV_PATH) -> bool:
+def is_first_run(path: Optional[str] = None) -> bool:
     """First run if no ``.env`` file exists yet."""
-    return not os.path.exists(path)
+    resolved = path if path is not None else _default_env_path(for_write=False)
+    return not os.path.exists(resolved)
 
 
 def is_interactive() -> bool:
@@ -297,25 +280,16 @@ def firms_key_valid(map_key: str) -> Optional[bool]:
     return "current_transactions" in body or "transaction" in body or "map_key" in body
 
 
-def find_feds_firelist(feds_dir: str = FEDS_DIR) -> Optional[str]:
-    """Locate the FEDS-MTBS fire list in ``feds_dir``, if present.
+def find_feds_firelists(feds_dir: str = FEDS_DIR) -> list[str]:
+    """Locate all FEDS-MTBS fire lists in ``feds_dir``, full archive first.
 
-    Matches, in order of preference:
-
-    * the bundled example list ``fireslist_examples.csv`` shipped by
-      ``--fetch-examples`` (FEDS perimeter bbox plus explicit ``tst``/``ted`` for
-      the eight demo fires), then
-    * the released summary GeoPackage ``fireslist_FEDS25MTBS_2012-2024.geojson``
-      (MTBS final perimeters + metadata for all 7,739 fires).
-
-    Any top-level ``*fire*list*`` file with a ``.geojson``, ``.gpkg`` or ``.csv``
-    extension is accepted case-insensitively, so a spelling difference never
-    disables this offline metadata source. The example list wins when present
-    (it carries the demo fires' exact end dates); otherwise GeoPackage/GeoJSON
-    lists win over a generic CSV.
+    Returns matching ``*fire*list*`` files (``.geojson``, ``.gpkg``, ``.csv``)
+    ordered with full lists first and bundled ``*example*`` lists last so callers
+    can merge them (full archive as base, example overrides for curated ``ted``
+    dates) without the 8-fire example CSV shadowing the full 7,739-fire archive.
     """
     if not os.path.isdir(feds_dir):
-        return None
+        return []
     candidates = []
     for ext in ("geojson", "gpkg", "csv"):
         candidates += [
@@ -323,20 +297,28 @@ def find_feds_firelist(feds_dir: str = FEDS_DIR) -> Optional[str]:
             if "list" in os.path.basename(f).lower()
             and "fire" in os.path.basename(f).lower()
         ]
-    # The bundled example list wins outright when present; otherwise prefer the
-    # released GeoPackage list (.geojson/.gpkg) over a CSV, and within a kind
-    # prefer a name containing the full word "firelist"/"fireslist".
     ext_rank = {".geojson": 0, ".gpkg": 0, ".csv": 1}
 
     def _key(f: str) -> tuple:
         base = os.path.basename(f).lower()
         _, ext = os.path.splitext(base)
-        not_example = "example" not in base  # examples list first (False < True)
+        is_example = "example" in base  # full lists first (False < True)
         named = "firelist" not in base and "fireslist" not in base
-        return (not_example, ext_rank.get(ext, 2), named, base)
+        return (is_example, ext_rank.get(ext, 2), named, base)
 
     candidates.sort(key=_key)
-    return candidates[0] if candidates else None
+    return candidates
+
+
+def find_feds_firelist(feds_dir: str = FEDS_DIR) -> Optional[str]:
+    """Locate the primary FEDS-MTBS fire list in ``feds_dir``, if present.
+
+    Prefers the released full list (``fireslist_FEDS25MTBS_2012-2024.geojson`` /
+    ``.gpkg``) over the 8-fire bundled ``fireslist_examples.csv``. Use
+    :func:`find_feds_firelists` when merging both.
+    """
+    lists = find_feds_firelists(feds_dir)
+    return lists[0] if lists else None
 
 
 def count_feds_gpkgs(base_dir: str = FEDS_DIR) -> int:
@@ -529,7 +511,11 @@ def _setup_fire_metadata(path: str) -> None:
     """
     print("\n[5/5] Fire name & acreage  (event metadata only -- geometry/window/")
     print("      bounds already come from the FEDS GeoPackage)")
-    feds_fl = find_feds_firelist()
+    full_feds_lists = [
+        p for p in find_feds_firelists()
+        if "example" not in os.path.basename(p).lower()
+    ]
+    feds_fl = full_feds_lists[0] if full_feds_lists else None
     mtbs_fl = os.path.exists(DEFAULT_FIRELIST_CACHE)
     print("      The gpkg still drives geometry whichever sources you pick.")
     options: list[Option] = [
@@ -583,26 +569,27 @@ def _setup_fire_metadata(path: str) -> None:
         print("      (Stage a list later with `python main.py --build-firelist`.)")
 
 
-def run_setup_wizard(path: str = ENV_PATH) -> None:
+def run_setup_wizard(path: Optional[str] = None) -> None:
     """Run the interactive first-run setup and persist results to ``.env``."""
+    resolved = path if path is not None else _default_env_path(for_write=True)
     print("=" * 70)
     print("  FireDataForge -- first-run setup")
     print("=" * 70)
     print("All steps are optional; skip any and rerun later with:  python main.py --setup")
     print("Features needing no setup: " + ", ".join(FREE_FEATURES))
 
-    _setup_gee(path)
-    _setup_firms(path)
+    _setup_gee(resolved)
+    _setup_firms(resolved)
     _setup_feds()
     _setup_globalwui()
-    _setup_fire_metadata(path)
+    _setup_fire_metadata(resolved)
 
     # Write the marker so .env exists and we don't nag on the next run.
-    set_env_var("FIREDATAFORGE_SETUP", datetime.now().strftime("%Y-%m-%dT%H:%M:%S"), path)
-    print("\nSettings saved to .env (gitignored). Setup complete.\n")
+    set_env_var("FIREDATAFORGE_SETUP", datetime.now().strftime("%Y-%m-%dT%H:%M:%S"), resolved)
+    print(f"\nSettings saved to {resolved}. Setup complete.\n")
 
 
-def ensure_setup(interactive: Optional[bool] = None, path: str = ENV_PATH) -> None:
+def ensure_setup(interactive: Optional[bool] = None, path: Optional[str] = None) -> None:
     """Load persisted settings and run the wizard on the first interactive run."""
     if interactive is None:
         interactive = is_interactive()

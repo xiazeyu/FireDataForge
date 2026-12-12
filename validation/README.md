@@ -20,7 +20,7 @@ Each event contributes one CSV row; the column names below are `<metric>.<field>
 | Metric (CSV key) | What it checks |
 |------------------|----------------|
 | `reprojection` | Pixel-center displacement after target-CRS → EPSG:4326 → target-CRS round trip (meters). Catches CRS / axis-order regressions. |
-| `frp_conservation` | Reloads the event's VIIRS fire points, re-splats them unmasked, and compares the rasterized total against two references: the summed point FRP (`rel_error`, i.e. the loss at the grid edge) and the expected in-grid Gaussian mass (`rel_error_vs_expected`, which must be ~0). The second is the real assertion — see the note below. |
+| `frp_conservation` | Reloads the event's VIIRS fire points (FIRMS points averaged over satellites, as in the pipeline), re-splats them unmasked, and compares the rasterized total against two references: the summed point FRP (`rel_error`, i.e. the loss at the grid edge) and the expected in-grid Gaussian mass (`rel_error_vs_expected`, which must be ~0). The second is the real assertion — see the note below. |
 | `categorical_landcover` | Overall accuracy between the pipeline `landcover` and a majority-aggregated native ESA WorldCover (10 m) reference on the same grid — the fraction of pixels where nearest-neighbour resampling agrees with the dominant native class (its complement is the disagreement rate). |
 | `categorical_wui` | Overall accuracy between the pipeline `wui` and a majority-aggregated native GlobalWUI (10 m) reference. |
 | `continuous_elevation` | RMSE / MAE of `elevation` vs. the native 3DEP DEM mean-aggregated to the target grid — the residual is sub-pixel terrain variance discarded by bilinear resampling. |

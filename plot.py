@@ -136,21 +136,26 @@ def plot_landcover(ax, data, title):
     present_classes = [v for v in unique_values if v in LANDCOVER_CLASSES]
     
     if not present_classes:
-        ax.imshow(data, cmap='tab20', interpolation='nearest')
+        masked = np.ma.masked_all_like(np.asarray(data, dtype=float))
+        cmap = ListedColormap(["#e5e5e5"])
+        cmap.set_bad("#e5e5e5", alpha=0.5)
+        ax.imshow(masked, cmap=cmap, interpolation='nearest')
         ax.set_title(title, fontsize=10)
         ax.axis('off')
         return
     
-    # Create colormap for present classes
+    # Create colormap for present classes; mask 0 (NoData) / 255 / unknown so
+    # BoundaryNorm never maps them to the first or last valid class color.
     colors = [LANDCOVER_CLASSES[v][1] for v in present_classes]
     cmap = ListedColormap(colors)
+    cmap.set_bad("#e5e5e5", alpha=0.4)
     
-    # Create boundaries for discrete colormap
     bounds = present_classes + [present_classes[-1] + 1]
     norm = BoundaryNorm(bounds, cmap.N)
+    masked = np.ma.masked_where(~np.isin(data, present_classes), data)
     
     # Plot
-    im = ax.imshow(data, cmap=cmap, norm=norm, interpolation='nearest')
+    im = ax.imshow(masked, cmap=cmap, norm=norm, interpolation='nearest')
     ax.set_title(title, fontsize=10)
     ax.axis('off')
     
@@ -171,30 +176,36 @@ def plot_wui(ax, data, title):
     - Red/Orange tones for WUI areas (intermix and interface)
     - Green tones for non-WUI vegetated areas
     - Gray tones for urban and other non-WUI areas
+    - 0 (water/NoData) and 255 (missing tile) are masked as light neutral background.
     """
     # Find unique values present in data
     unique_values = np.unique(data)
-    unique_values = unique_values[unique_values != 0]  # Exclude NoData (0)
+    unique_values = unique_values[unique_values != 0]  # Exclude Water/NoData (0)
     
     # Filter to only known WUI classes (1-8)
     present_classes = [v for v in unique_values if v in WUI_CLASSES]
     
     if not present_classes:
-        ax.imshow(data, cmap='tab10', interpolation='nearest')
+        masked = np.ma.masked_all_like(np.asarray(data, dtype=float))
+        cmap = ListedColormap(["#e5e5e5"])
+        cmap.set_bad("#e5e5e5", alpha=0.5)
+        ax.imshow(masked, cmap=cmap, interpolation='nearest')
         ax.set_title(title, fontsize=10)
         ax.axis('off')
         return
     
-    # Create colormap for present classes
+    # Create colormap for present classes; mask 0 (water/NoData) and 255
+    # (missing tile) so BoundaryNorm does not clamp them onto class 1 or 8.
     colors = [WUI_CLASSES[v][1] for v in present_classes]
     cmap = ListedColormap(colors)
+    cmap.set_bad("#e5e5e5", alpha=0.4)
     
-    # Create boundaries for discrete colormap
     bounds = present_classes + [present_classes[-1] + 1]
     norm = BoundaryNorm(bounds, cmap.N)
+    masked = np.ma.masked_where(~np.isin(data, present_classes), data)
     
     # Plot
-    im = ax.imshow(data, cmap=cmap, norm=norm, interpolation='nearest')
+    im = ax.imshow(masked, cmap=cmap, norm=norm, interpolation='nearest')
     ax.set_title(title, fontsize=10)
     ax.axis('off')
     
@@ -274,15 +285,13 @@ def plot_event_data(event_id: str, output_dir: str = 'output', show: bool = Fals
     event_path = os.path.join(output_dir, event_id)
     
     if not os.path.exists(event_path):
-        print(f"Error: Directory not found: {event_path}")
-        sys.exit(1)
+        raise FileNotFoundError(f"Directory not found: {event_path}")
     
     # Find all raster layer files (task_info / coordinates are already excluded)
     data_files = [os.path.basename(p) for p in layer_files(event_path)]
 
     if not data_files:
-        print(f"Error: No layer files found in {event_path}")
-        sys.exit(1)
+        raise FileNotFoundError(f"No layer files found in {event_path}")
 
     print(f"Found {len(data_files)} data files for event: {event_id}")
 
@@ -378,10 +387,15 @@ def plot_event_data(event_id: str, output_dir: str = 'output', show: bool = Fals
                 
                 _render_layer(axes[plot_idx], name, plot_data, title, config)
 
-                # Print stats (only once per data file)
+                # Print stats (only once per data file, ignoring NaN/inf)
                 if frame_label is None or frame_label == "First":
+                    finite = plot_data[np.isfinite(plot_data)]
+                    if finite.size:
+                        lo_s, hi_s = f"{float(finite.min()):.2f}", f"{float(finite.max()):.2f}"
+                    else:
+                        lo_s, hi_s = "nan", "nan"
                     print(f"  {name}: shape={plot_data.shape}, "
-                          f"min={plot_data.min():.2f}, max={plot_data.max():.2f}, "
+                          f"min={lo_s}, max={hi_s}, "
                           f"frames={len(data_obj.data)}")
                 
                 plot_idx += 1
@@ -429,8 +443,7 @@ def plot_time_series(event_id: str, layer_name: str, output_dir: str = 'output',
             os.path.join(output_dir, event_id, f'{layer_name}{DATA_EXT}'))
 
         if not os.path.exists(filepath):
-            print(f"Error: File not found: {filepath}")
-            sys.exit(1)
+            raise FileNotFoundError(f"File not found: {filepath}")
 
         data_obj = load_numpy(filepath)
     n_frames = len(data_obj.data)
@@ -456,11 +469,18 @@ def plot_time_series(event_id: str, layer_name: str, output_dir: str = 'output',
     config_cmap = PLOT_CONFIG.get(config_key, {}).get('cmap')
     cmap = cmap_map.get(layer_name) or config_cmap or 'Reds'
     
-    # Compute shared color range across all frames for a consistent scale
+    # Compute shared color range across finite pixels in all frames
     all_vals = [f for f in data_obj.data if isinstance(f, np.ndarray)]
-    if all_vals:
-        vmin = min(float(f.min()) for f in all_vals)
-        vmax = max(float(f.max()) for f in all_vals)
+    finite_mins = []
+    finite_maxs = []
+    for f in all_vals:
+        fin = f[np.isfinite(f)]
+        if fin.size:
+            finite_mins.append(float(fin.min()))
+            finite_maxs.append(float(fin.max()))
+    if finite_mins:
+        vmin = min(finite_mins)
+        vmax = max(finite_maxs)
     else:
         vmin, vmax = None, None
     
@@ -529,13 +549,11 @@ def plot_all_time_series(event_id: str, output_dir: str = 'output', show: bool =
     """
     event_path = os.path.join(output_dir, event_id)
     if not os.path.exists(event_path):
-        print(f'Error: Directory not found: {event_path}')
-        sys.exit(1)
+        raise FileNotFoundError(f'Directory not found: {event_path}')
 
     paths = layer_files(event_path)
     if not paths:
-        print(f'Error: No layer files found in {event_path}')
-        sys.exit(1)
+        raise FileNotFoundError(f'No layer files found in {event_path}')
 
     plotted = 0
     for path in paths:
@@ -603,13 +621,11 @@ def plot_all_channels(event_id: str, output_dir: str = 'output'):
     """Plot every data channel for an event as separate PNG files."""
     event_path = os.path.join(output_dir, event_id)
     if not os.path.exists(event_path):
-        print(f'Error: Directory not found: {event_path}')
-        sys.exit(1)
+        raise FileNotFoundError(f'Directory not found: {event_path}')
 
     paths = layer_files(event_path)
     if not paths:
-        print(f'Error: No layer files found in {event_path}')
-        sys.exit(1)
+        raise FileNotFoundError(f'No layer files found in {event_path}')
 
     print(f'Plotting {len(paths)} channels for event: {event_id}')
 
@@ -807,11 +823,15 @@ def main():
         if not event_id:
             parser.error("Either event_id or --batch is required")
 
-        if args.timeseries:
-            plot_time_series(event_id, args.timeseries, args.output_dir, args.show)
-        else:
-            plot_event(event_id, args.output_dir, args.show, features=features,
-                       pdf=args.pdf, mode=args.mode)
+        try:
+            if args.timeseries:
+                plot_time_series(event_id, args.timeseries, args.output_dir, args.show)
+            else:
+                plot_event(event_id, args.output_dir, args.show, features=features,
+                           pdf=args.pdf, mode=args.mode)
+        except (FileNotFoundError, ValueError) as exc:
+            print(f"Error: {exc}")
+            sys.exit(1)
 
 
 if __name__ == '__main__':

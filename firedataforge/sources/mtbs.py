@@ -112,7 +112,11 @@ def query_mtbs(event_id: str, include_provisional: bool = True) -> Optional[dict
     try:
         with urllib.request.urlopen(f"{MTBS_REST_URL}?{query}", timeout=30) as resp:
             payload = json.loads(resp.read().decode())
-        features = payload.get("features") or []
+        if isinstance(payload, dict) and "error" in payload:
+            log.warning(f"MTBS service error for {event_id}: {payload['error']}")
+            features = []
+        else:
+            features = (payload.get("features") if isinstance(payload, dict) else None) or []
         if features:
             record = _record_from_feature(features[0], event_id)
             if record is not None:
@@ -149,7 +153,17 @@ def iter_all_events(year_min: Optional[int] = None, page_size: int = 2000) -> It
         })
         with urllib.request.urlopen(f"{MTBS_REST_URL}?{query}", timeout=120) as resp:
             payload = json.loads(resp.read().decode())
-        features = payload.get("features") or []
+        if not isinstance(payload, dict):
+            raise RuntimeError(
+                f"MTBS service returned unexpected JSON payload type: {type(payload).__name__}"
+            )
+        if "error" in payload:
+            raise RuntimeError(f"MTBS service error: {payload['error']}")
+        if "features" not in payload or not isinstance(payload["features"], list):
+            raise RuntimeError(
+                f"MTBS service response missing 'features' list (keys={sorted(payload.keys())})"
+            )
+        features = payload["features"]
         if not features:
             break
         for feature in features:

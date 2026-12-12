@@ -14,7 +14,7 @@ from shapely import wkt as shapely_wkt
 from shapely.geometry import box
 from tqdm import tqdm
 
-from firedataforge.config import find_feds_firelist, metadata_priority
+from firedataforge.config import find_feds_firelists, metadata_priority
 from firedataforge.constants import (
     CACHE_DIR, DEFAULT_FIRE_WINDOW_DAYS,
     DEFAULT_FIRELIST_CACHE, FEDS_DIR,
@@ -202,13 +202,18 @@ def _read_firelist(path: Optional[str]) -> dict[str, dict]:
 
 
 def read_feds_firelist(feds_dir: str = FEDS_DIR) -> dict[str, dict]:
-    """Read the local FEDS-MTBS fire list, or ``{}`` if none is present.
+    """Read and merge local FEDS-MTBS fire lists, or ``{}`` if none is present.
 
-    Reads whichever list :func:`find_feds_firelist` locates in ``feds_dir`` -- the
-    bundled ``fireslist_examples.csv`` (preferred when present) or the released
-    ``fireslist_FEDS25MTBS_2012-2024.geojson`` GeoPackage.
+    Loads every matching fire list from :func:`find_feds_firelists` in priority
+    order: the released full list (``fireslist_FEDS25MTBS_2012-2024.geojson`` /
+    ``.gpkg``) forms the base, and ``fireslist_examples.csv`` overlays its eight
+    curated entries (carrying exact ``ted`` dates) without shadowing the rest of
+    the archive.
     """
-    return _read_firelist(find_feds_firelist(feds_dir))
+    merged: dict[str, dict] = {}
+    for path in find_feds_firelists(feds_dir):
+        merged.update(_read_firelist(path))
+    return merged
 
 
 def _read_fire_cache(path: Optional[str] = DEFAULT_FIRELIST_CACHE) -> dict[str, dict]:
@@ -647,6 +652,10 @@ def get_task_info(
         ValueError: If ``crs`` is not a projected, metre-based CRS (see
             :func:`validate_projected_crs`), or ``aoi_mode`` is not a known mode.
     """
+    if resolution <= 0:
+        raise ValueError(f"resolution must be positive, got {resolution}")
+    if buffer < 0:
+        raise ValueError(f"buffer must be non-negative, got {buffer}")
     if crs is None:
         crs = default_crs_for(fire_info.bounds)
     validate_projected_crs(crs)

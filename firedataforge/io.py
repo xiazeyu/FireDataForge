@@ -37,12 +37,14 @@ import glob
 import json
 import logging
 import os
+import tempfile
 from dataclasses import asdict, fields, replace
 from datetime import datetime
 from typing import Any
 
 import numpy as np
 
+from firedataforge.constants import _apply_default_mode
 from firedataforge.schemas import SCHEMA_VERSION, DataLayer, GeoReference, ProcessingTask
 
 log = logging.getLogger(__name__)
@@ -134,7 +136,21 @@ def _write_layer(path: str, layer: DataLayer) -> None:
     if layout == "json":
         meta["data"] = layer.data
 
-    np.savez_compressed(path, meta=np.array(json.dumps(_encode(meta))), **arrays)
+    parent = os.path.dirname(path) or "."
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(
+        dir=parent, prefix=f".{os.path.basename(path)}.", suffix=".tmp"
+    )
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            np.savez_compressed(
+                fh, meta=np.array(json.dumps(_encode(meta))), **arrays
+            )
+        _apply_default_mode(tmp)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
 
 
 # --------------------------------------------------------------------------
@@ -250,13 +266,21 @@ def load_numpy(filepath: str) -> DataLayer:
     with np.load(path) as handle:  # note: no allow_pickle
         meta = _decode(json.loads(handle["meta"].item()))
         layout = meta.pop("layout", "stacked")
-        meta.pop("n_frames", None)
+        n_frames = meta.pop("n_frames", None)
         if layout == "stacked":
             # Iterating the stacked cube yields per-frame views, restoring the
             # list-of-frames shape DataLayer.data promises.
             meta["data"] = list(handle["data"])
         elif layout == "ragged":
-            keys = sorted(k for k in handle.files if k.startswith("data_"))
+            keys = sorted(
+                (k for k in handle.files if k.startswith("data_")),
+                key=lambda k: int(k.split("_", 1)[1]),
+            )
+            if n_frames is not None and len(keys) != int(n_frames):
+                raise ValueError(
+                    f"Corrupt ragged layer {path}: expected {n_frames} frame(s), "
+                    f"found {len(keys)}"
+                )
             meta["data"] = [handle[k] for k in keys]
         elif "data" not in meta:
             meta["data"] = []
