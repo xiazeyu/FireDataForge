@@ -80,6 +80,8 @@ def _ensure_ee_initialized() -> None:
 GEE_MAX_REQUEST_BYTES = 40 * 1024 * 1024
 # Size the strips for the worst case (float64 pixels) so any band type fits.
 GEE_WORST_CASE_BYTES_PER_PX = 8
+# Strips are halved on "User memory limit exceeded", but never below this height.
+GEE_MIN_STRIP_ROWS = 32
 
 
 def _download_processed_image(
@@ -111,7 +113,9 @@ def _download_processed_image(
 
     # Earth Engine caps a single computePixels request at 48 MiB. Large AOIs
     # (e.g. a 4000 x 2500 px float grid, ~80 MB) are fetched as horizontal
-    # strips on the same pixel grid and stitched back together.
+    # strips on the same pixel grid and stitched back together. Compute memory is
+    # capped separately and depends on the image expression (e.g. a median over
+    # hundreds of scenes), so a strip that exceeds it is retried at half height.
     height, width = task_info.shape
     minx, miny, maxx, maxy = task_info.bounds
     res = task_info.resolution
@@ -122,13 +126,20 @@ def _download_processed_image(
                  f"downloading '{band_name}' in {n_strips} strips")
 
     strips: list[np.ndarray] = []
-    for r0 in range(0, height, rows_per_strip):
+    r0 = 0
+    while r0 < height:
         r1 = min(r0 + rows_per_strip, height)
         strip_bounds = (minx, maxy - r1 * res, maxx, maxy - r0 * res)
         roi = ee.Geometry.Rectangle(strip_bounds, task_info.crs, False)
         try:
             data = geemap.ee_to_numpy(image, region=roi)
         except Exception as e:
+            if "memory limit" in str(e).lower() and r1 - r0 > GEE_MIN_STRIP_ROWS:
+                # Keep the smaller height for the remaining rows of this band.
+                rows_per_strip = max(GEE_MIN_STRIP_ROWS, (r1 - r0) // 2)
+                log.info(f"Earth Engine ran out of memory on '{band_name}' rows "
+                         f"{r0}:{r1}; retrying in strips of {rows_per_strip} rows")
+                continue
             log.error(f"Error downloading with geemap: {e}")
             raise e
         if data is None:
@@ -139,6 +150,7 @@ def _download_processed_image(
         assert data.shape == (r1 - r0, width), \
             f"Strip rows {r0}:{r1} came back as {data.shape}, expected {(r1 - r0, width)}"
         strips.append(data)
+        r0 = r1
 
     data = strips[0] if len(strips) == 1 else np.concatenate(strips, axis=0)
 
