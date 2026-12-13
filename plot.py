@@ -23,6 +23,7 @@ Usage:
 """
 
 import argparse
+import json
 import os
 import sys
 
@@ -269,6 +270,43 @@ def _render_layer(ax, name: str, plot_data: np.ndarray, title: str, config: dict
         )
 
 
+def _current_layer_files(event_path: str) -> list[str]:
+    """Return layer paths from ``event_path``, excluding stale/failed files per ``task_summary.json``."""
+    paths = layer_files(event_path)
+    try:
+        with open(os.path.join(event_path, "task_summary.json")) as fh:
+            entries = json.load(fh)["layers"]
+        if not isinstance(entries, dict):
+            return paths
+        current = {
+            name
+            for entry in entries.values()
+            if isinstance(entry, dict) and entry.get("status") == "ok"
+            for name in (entry.get("files") or [])
+        }
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return paths  # legacy directories without a usable task_summary.json
+    return [p for p in paths if os.path.basename(p) in current]
+
+
+def _file_is_current(event_path: str, filename: str) -> bool:
+    """True unless ``task_summary.json`` marks ``filename`` outside ``ok`` entries."""
+    try:
+        with open(os.path.join(event_path, "task_summary.json")) as fh:
+            entries = json.load(fh)["layers"]
+        if not isinstance(entries, dict):
+            return True
+        current = {
+            name
+            for entry in entries.values()
+            if isinstance(entry, dict) and entry.get("status") == "ok"
+            for name in (entry.get("files") or [])
+        }
+        return filename in current
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return True
+
+
 def plot_event_data(event_id: str, output_dir: str = 'output', show: bool = False,
                     features: list[str] | None = None, pdf: bool = False):
     """Load and plot all data for a fire event as a single overview grid.
@@ -287,8 +325,8 @@ def plot_event_data(event_id: str, output_dir: str = 'output', show: bool = Fals
     if not os.path.exists(event_path):
         raise FileNotFoundError(f"Directory not found: {event_path}")
     
-    # Find all raster layer files (task_info / coordinates are already excluded)
-    data_files = [os.path.basename(p) for p in layer_files(event_path)]
+    # Find current raster layer files (excluding task_info, coordinates, and stale/failed files)
+    data_files = [os.path.basename(p) for p in _current_layer_files(event_path)]
 
     if not data_files:
         raise FileNotFoundError(f"No layer files found in {event_path}")
@@ -439,11 +477,16 @@ def plot_time_series(event_id: str, layer_name: str, output_dir: str = 'output',
     (e.g. plot_all_time_series) avoid re-reading the file.
     """
     if data_obj is None:
+        event_path = os.path.join(output_dir, event_id)
         filepath = resolve_path(
-            os.path.join(output_dir, event_id, f'{layer_name}{DATA_EXT}'))
+            os.path.join(event_path, f'{layer_name}{DATA_EXT}'))
 
         if not os.path.exists(filepath):
             raise FileNotFoundError(f"File not found: {filepath}")
+        if not _file_is_current(event_path, os.path.basename(filepath)):
+            raise FileNotFoundError(
+                f"Layer '{layer_name}' is stale or failed per task_summary.json: {filepath}"
+            )
 
         data_obj = load_numpy(filepath)
     n_frames = len(data_obj.data)
@@ -551,7 +594,7 @@ def plot_all_time_series(event_id: str, output_dir: str = 'output', show: bool =
     if not os.path.exists(event_path):
         raise FileNotFoundError(f'Directory not found: {event_path}')
 
-    paths = layer_files(event_path)
+    paths = _current_layer_files(event_path)
     if not paths:
         raise FileNotFoundError(f'No layer files found in {event_path}')
 
@@ -623,7 +666,7 @@ def plot_all_channels(event_id: str, output_dir: str = 'output'):
     if not os.path.exists(event_path):
         raise FileNotFoundError(f'Directory not found: {event_path}')
 
-    paths = layer_files(event_path)
+    paths = _current_layer_files(event_path)
     if not paths:
         raise FileNotFoundError(f'No layer files found in {event_path}')
 

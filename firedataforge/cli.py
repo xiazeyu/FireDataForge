@@ -191,3 +191,7 @@ def main() -> None:
         result = process_single_fire(args.event_id, processing_args)
         if _is_failed_run(result):
             raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    main()

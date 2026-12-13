@@ -59,8 +59,8 @@ def _read_summary(event_dir):
         return None
 
 
-def _channel_is_valid_in_summary(name, summary):
-    """False when ``task_summary.json`` explicitly marks ``name`` failed/skipped/stale."""
+def _channel_is_valid_in_summary(name, summary, filename=None):
+    """False when ``task_summary.json`` marks the resolved file failed/skipped/stale."""
     if not summary:
         return True
     layers = summary.get("layers")
@@ -72,10 +72,15 @@ def _channel_is_valid_in_summary(name, summary):
         return True
     if entry.get("status") != "ok":
         return False
+    files = entry.get("files") or []
     stale = entry.get("stale_files") or []
-    if f"{name}{fdf.DATA_EXT}" in stale or f"{name}.npy" in stale:
-        return False
-    return True
+    if filename is not None:
+        if filename in files:
+            return True
+        return filename not in stale
+    if f"{name}{fdf.DATA_EXT}" in files or f"{name}.npy" in files:
+        return True
+    return f"{name}{fdf.DATA_EXT}" not in stale and f"{name}.npy" not in stale
 
 
 def _is_valid_event_dir(event_dir, channels=CHANNELS):
@@ -107,11 +112,11 @@ def load_event_stack(event_dir, channels=CHANNELS):
     arrays = []
     present = []
     for name in channels:
-        if not _channel_is_valid_in_summary(name, summary):
+        path = fdf.resolve_path(os.path.join(event_dir, f"{name}{fdf.DATA_EXT}"))
+        if not _channel_is_valid_in_summary(name, summary, os.path.basename(path)):
             arrays.append(np.full(shape, np.nan, dtype=np.float32))
             present.append(False)
             continue
-        path = fdf.resolve_path(os.path.join(event_dir, f"{name}{fdf.DATA_EXT}"))
         if os.path.exists(path):
             layer = fdf.load_numpy(path)
             if layer.data:
