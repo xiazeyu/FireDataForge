@@ -1,20 +1,7 @@
-"""Convert saved ``.npz`` layers into GeoTIFFs for GIS desktop tools.
+"""Export saved ``.npz`` layers to GeoTIFFs under ``<event_id>/geotiff/``.
 
-The ``.npz`` outputs are the canonical product: compressed, self-describing, and
-a one-line ``np.load`` for downstream ML code. But they are opaque to QGIS and
-ArcGIS, which is where a lot of fire-science work happens. This module is a
-post-hoc converter -- it reads an event directory the pipeline already produced
-and writes ``<event_id>/geotiff/<name>.tif`` beside it, so the pipeline's own
-outputs are unchanged. See ``to_geotiff.py`` for the command-line entry point.
-
-The conversion is lossy in one direction only: GeoTIFF carries the pixels, the
-CRS, and the affine transform, but not the rich :class:`~firedataforge.schemas.DataLayer`
-envelope. Timestamps survive as per-band descriptions and a few scalar fields
-land in GDAL metadata tags; anything needing the full envelope (``note``,
-``categories``, provenance) should read the ``.npz``.
-
-Every frame of a time-series layer becomes one band, so a ``frp_daytime`` with
-9 frames is a 9-band GeoTIFF whose band descriptions are the observation times.
+Each frame becomes one band (timestamp in band description). GeoTIFF carries pixels,
+CRS, and transform; ``.npz`` remains canonical for full ``DataLayer`` metadata.
 """
 
 import json

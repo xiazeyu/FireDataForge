@@ -57,29 +57,7 @@ def download_to_file(
     headers: Optional[dict[str, str]] = None,
     connections: int = 1,
 ) -> str:
-    """Stream ``url`` to ``dest_path`` atomically, with a byte-level progress bar.
-
-    Writes to ``<dest_path>.part`` and renames on success, so an interrupted
-    download never leaves a half-written file in place. The bar tracks transferred
-    bytes against the response ``Content-Length`` (indeterminate if absent) and
-    auto-hides on a non-TTY stderr.
-
-    Args:
-        url: Source URL.
-        dest_path: Final destination path (its parent dir is created).
-        desc: Short bar label (defaults to the destination basename).
-        timeout: Per-request socket timeout in seconds.
-        headers: Extra request headers (a default User-Agent is always sent).
-        connections: Number of parallel HTTP range connections to use. ``>1``
-            splits the file into that many byte segments fetched concurrently,
-            which bypasses per-connection server throttling (e.g. Zenodo). Falls
-            back to a single stream when the server does not honour range requests,
-            the size is unknown, or the file is too small to split (see
-            ``_MIN_SPLIT``).
-
-    Returns:
-        ``dest_path``.
-    """
+    """Atomically download ``url`` to ``dest_path`` with a tqdm bar (supports parallel HTTP range segments when ``connections > 1``)."""
     parent = os.path.dirname(dest_path) or "."
     os.makedirs(parent, exist_ok=True)
     req_headers = {"User-Agent": _USER_AGENT}

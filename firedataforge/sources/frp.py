@@ -657,53 +657,23 @@ def _gaussian_splat_rasterize(
     source_resolution: float = 375.0,
     mask: Optional[np.ndarray] = None,
 ) -> np.ndarray:
-    """Rasterize points using Gaussian splatting (mass-preserving).
+    """Mass-preserving Gaussian splat of VIIRS points onto the task grid.
 
-    Each point's FRP is spread over a Gaussian footprint the size of the source
-    sensor's pixel (375 m for VIIRS), with weights normalized to sum to one, so
-    per-pixel values are shares of the detection's FRP and the footprint sums to it.
-
-    Without ``mask``, weights are normalized over the whole kernel window, in
-    grid or not: a detection near the grid edge contributes only the in-grid
-    fraction of its Gaussian mass, and one whose window is off the grid nothing.
-    Normalizing over the in-grid part would pile the rest onto the edge cells.
-
-    With ``mask`` (the fire perimeter), weights outside it are zero and the rest
-    are normalized, so the detection's full FRP lands inside the perimeter: the
-    fire cannot radiate from ground it has not reached, and masking after the
-    splat would instead discard that share (13% for a median small fire). A
-    detection more than half a sensor pixel from the perimeter is another
-    heat source and is dropped.
-
-    Args:
-        x: X coordinates in target CRS.
-        y: Y coordinates in target CRS.
-        values: Values to rasterize (e.g., FRP).
-        bounds: Bounding box (minx, miny, maxx, maxy).
-        shape: Output shape (height, width).
-        resolution: Target pixel resolution in meters.
-        source_resolution: Source sensor pixel resolution in meters (default 375m for VIIRS).
-        mask: Boolean perimeter mask of ``shape``, or ``None``.
-
-    Returns:
-        float32 raster of FRP shares (MW).
+    Normalizes weights over the full kernel (preventing edge pile-up); when ``mask`` is
+    given, zeroes weights outside the perimeter before normalizing and drops detections
+    more than half a sensor pixel outside.
     """
     minx, _, _, maxy = bounds
     height, width = shape
     raster = np.zeros(shape, dtype=np.float64)
 
-    # Gaussian sigma in pixels (sigma = source_resolution / 2 = 187.5 m
-    # for 375 m VIIRS: ~47% of 2D Gaussian mass lies inside the +/-1 sigma square,
-    # ~86.5% within r = 375 m, and ~99.5% within the +/-3 sigma kernel window).
     sigma_pixels = (source_resolution / resolution) / 2.0
     kernel_radius = int(np.ceil(3 * sigma_pixels))
     offsets = np.arange(-kernel_radius, kernel_radius + 1)
 
-    # Farthest a detection may sit from the nearest perimeter cell centre: half a
-    # sensor pixel, or half a cell diagonal on grids coarser than that.
+    # Max distance from perimeter cell center: half a sensor pixel (or half cell diagonal).
     reach_sq = max(source_resolution / 2.0 / resolution, np.sqrt(0.5)) ** 2
 
-    # Fractional pixel coordinates
     px = (np.asarray(x, dtype=float) - minx) / resolution
     py = (maxy - np.asarray(y, dtype=float)) / resolution
 
@@ -839,29 +809,7 @@ def _rasterize_fire_points(
     time_of_day: Literal['all', 'day', 'night'] = 'all',
     lon: Optional[float] = None,
 ) -> tuple[list[np.ndarray], list[datetime]]:
-    """Rasterize fire points and apply perimeter masking.
-
-    Groups fire points by time intervals and creates FRP rasters using the
-    mass-preserving Gaussian splat, or, when ``point_max`` is set, a per-pixel
-    maximum of the raw FRP (for ``fireline_max_frp``, which needs true MW intensity).
-    Splatted FRP is averaged over the satellites seen in each half-day
-    (:func:`_satellites_per_overpass`) when the points name their satellite.
-
-    Args:
-        df: DataFrame with fire point data.
-        task_info: Task configuration.
-        perimeter_masks: List of fire perimeter masks.
-        perimeter_timestamps: List of perimeter timestamps.
-        time_interval_hours: Time interval for grouping points.
-        point_max: If True, keep the per-pixel max raw FRP instead of splatting.
-        time_of_day: Overpass the points come from; places the time bins
-            (:func:`_overpass_groups`) and frame stamps (:func:`_overpass_stamp`).
-        lon: Event longitude for both (:func:`_frp_longitude`); defaults to the
-            points' median longitude.
-
-    Returns:
-        Tuple of (list of FRP rasters, list of timestamps).
-    """
+    """Group fire points by overpass and rasterize (Gaussian splat, or per-pixel max if ``point_max``)."""
     if df.empty:
         return [], []
 
@@ -869,16 +817,13 @@ def _rasterize_fire_points(
     shape = task_info.shape
     resolution = task_info.resolution
 
-    # Transform point coordinates from lat/lon to target CRS
     transformer = Transformer.from_crs("EPSG:4326", task_info.crs, always_xy=True)
     x, y = transformer.transform(df["Lon"].values, df["Lat"].values)
     df = df.copy()
     df["x"] = np.array(x)
     df["y"] = np.array(y)
 
-    # Group by time intervals laid out in local solar time around the VIIRS
-    # overpasses (_overpass_groups). Edges fixed at 00:00 / 12:00 UTC fall in
-    # the local afternoon in Alaska and cut its day overpass in two.
+    # Bin in local solar time so high-latitude day overpasses straddling 00:00 UTC stay whole.
     if lon is None:
         lon = float(df["Lon"].median())
     df["time_group"] = _overpass_groups(df["t"], lon, time_interval_hours, time_of_day)
@@ -890,14 +835,9 @@ def _rasterize_fire_points(
     for tg in tqdm(time_groups, desc="Rasterizing FRP"):
         group = df[df["time_group"] == tg]
 
-        # Stamp the frame with its overpass on the perimeter's time grid
         target_time = _overpass_stamp(group["t"], lon, time_of_day)
 
-        # Guard against stray points belonging to an adjacent 12 h overpass.
-        # Firepix stamps sit exactly on the FEDS grid (6 h half-step); FIRMS
-        # points are already partitioned into disjoint 12 h local solar windows
-        # while feds_label_to_utc rounds to the hour and caps west of 157.5W,
-        # so allow +2 h slack on FIRMS to keep valid window-edge detections.
+        # Drop stray points from adjacent overpasses (+2 h slack on FIRMS for hourly rounding / AK cap).
         if time_of_day in ('day', 'night'):
             tol = (
                 FEDS_HALF_STEP
@@ -944,18 +884,7 @@ def _load_frp_points(
     firepix_dir: str = DEFAULT_FIREPIX_DIR,
     cache_dir: str = CACHE_DIR,
 ) -> pd.DataFrame:
-    """Load and filter the VIIRS active-fire points for an event.
-
-    Selects the source (FEDS25MTBS firepix for pre-2025 fires with a perimeter, else
-    NASA FIRMS), clips to the task window ``[t_start, t_end]`` widened by half a
-    FEDS step (:func:`_frp_window`; all times UTC), and partitions day/night
-    overpasses via the FEDS half-day step hour (firepix) or local solar time
-    (FIRMS), avoiding high-latitude polar-day ``DNFlag`` leakage. Shared by the
-    splatted FRP layers (:func:`process_frp`) and the point-max
-    ``fireline_max_frp`` input (:func:`process_fireline_frp_points`).
-
-    Returns a DataFrame with columns ``[Lat, Lon, FRP, Confidence, DNFlag, t, ...]``.
-    """
+    """Load VIIRS points (firepix for pre-2025 with perimeter, else FIRMS), clip to window, and split day/night."""
     if perimeter_data is not None and task_info.year < 2025:
         df = _load_firepix_data(task_info, firepix_dir, cache_dir=cache_dir)
     else:
@@ -966,14 +895,10 @@ def _load_frp_points(
         df = df[(df["t"] >= t_lo) & (df["t"] <= t_hi)].copy()
     if time_of_day in ('day', 'night') and not df.empty:
         if "FedsStep" in df.columns:
-            # Firepix: partition by the FEDS half-day step label (00:00 night,
-            # 12:00 day). Identical to DNFlag on CONUS; prevents Alaska polar-day
-            # night detections flagged 'D' from leaking into daytime frames.
+            # Firepix: use FEDS step label (avoids polar-day DNFlag leakage in AK).
             df = df[df["FedsStep"] == time_of_day].copy()
         else:
-            # FIRMS: partition by local solar time centered on the nominal VIIRS
-            # overpasses (day = [07:30, 19:30), night = [19:30, 07:30) local solar)
-            # so high-latitude midnight-sun passes stay separated into day/night.
+            # FIRMS: partition by local solar time ([07:30, 19:30) day) for high-latitude safety.
             lon = _frp_longitude(task_info, cache_dir)
             local_hour = (
                 df["t"].dt.hour
@@ -998,44 +923,10 @@ def process_frp(
     firepix_dir: str = DEFAULT_FIREPIX_DIR,
     cache_dir: str = CACHE_DIR,
 ) -> DataLayer:
-    """Process VIIRS active-fire points into a rasterized FRP (MW) time series.
+    """Build a mass-preserving Gaussian-splat FRP (MW) time series for ``task_info``.
 
-    Source selection:
-      * With a FEDS perimeter (``perimeter_data`` given), the paper's behavior:
-        pre-2025 fires use the bundled FEDS25MTBS firepix archive (which now
-        covers 2012-2024), 2025+ fires use the NASA FIRMS Area API, and every
-        frame is masked to the perimeter.
-      * Without a FEDS perimeter, FRP is sourced from NASA FIRMS for any year and
-        left *unmasked* (``perimeter_masked=False`` in the metadata), so the layer
-        is still produced when the FEDS archive is absent.
-
-    Rasterization uses a mass-preserving Gaussian splat confined to the
-    perimeter (see :func:`_gaussian_splat_rasterize`). FIRMS detections from
-    several satellites are averaged, not added, so a frame is comparable with the
-    S-NPP-only firepix years (:func:`_satellites_per_overpass`).
-
-    Args:
-        task_info: Task configuration (event details, grid, time window).
-        perimeter_data: Perimeter DataLayer from :func:`process_feds25mtbs` used for
-            masking; ``None`` disables masking and forces the FIRMS source.
-        time_interval_hours: Interval for grouping fire points (default 12 hours).
-        time_of_day: ``'all'`` (default), ``'day'``, or ``'night'`` -- selected
-            by FEDS step hour (firepix) or local solar time (FIRMS).
-        firms_dir: Directory containing the FIRMS streaming cache / archive CSVs.
-        firepix_dir: Directory containing the FEDS25MTBS firepix CSVs.
-        cache_dir: Cache root for on-the-fly FIRMS/firepix downloads (each under
-            its own fixed subfolder).
-
-    Either way, frames are restricted to the overpasses of the task window's
-    FEDS steps (``[task_info.t_start, task_info.t_end]`` widened by half a step,
-    all UTC) so FRP shares the same temporal extent as the perimeter/fireline
-    layers. Frame timestamps are UTC acquisition times (FIRMS) or the UTC
-    stamps of the FEDS steps (firepix).
-
-    Returns:
-        DataLayer named ``frp`` / ``frp_daytime`` / ``frp_nighttime`` with one
-        raster per time step, parallel ``timestamps``, ``unit="MW"``, and a
-        ``note`` recording the source and whether masking was applied.
+    Uses FEDS firepix for pre-2025 events with a perimeter, else NASA FIRMS (averaged
+    over contributing satellites). Masking is applied when ``perimeter_data`` is given.
     """
     # Determine output name and source suffix based on time_of_day
     if time_of_day == 'day':

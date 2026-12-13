@@ -97,36 +97,10 @@ def download_nifc_perimeters(
     task_info: ProcessingTask,
     lookback_years: int = 5,
 ) -> DataLayer:
-    """Download NIFC InteragencyFirePerimeterHistory perimeters that intersect
-    the AOI and burned within the `lookback_years` years before the current
-    fire's start, then rasterize to a most-recent-burn-year raster.
+    """Rasterize NIFC IFPH perimeters from the prior ``lookback_years`` into a most-recent-burn-year layer (``NaN`` = unburned).
 
-    Fills the recent-fires gap left by LANDFIRE Annual Disturbance (1–2 yr
-    MTBS-fed lag) and HDIST (truncated ~2022). NIFC IFPH consolidates final
-    perimeters from CALFIRE/USFS/BLM/NPS and updates roughly monthly, so any
-    fire that ended before ``task_info.t_start`` is captured here even if
-    LANDFIRE has not yet ingested it.
-
-    Queries the All-Years view and, when the lookback window touches the 2020s,
-    also the ``_2020s_Read_Only`` decade layer -- the All-Years view is nearly
-    empty for 2020+ (see :data:`NIFC_IFPH_2020S_URL`), so without the decade
-    sweep a post-2019 event would see no recent burns at all. Rows returned by
-    both services (or duplicated between agency and WFIGS copies) dedupe by
-    their attribute tuple; genuinely distinct copies of the same incident are
-    kept, which is harmless -- rasterization keeps one year per pixel.
-
-    Args:
-        task_info: Task configuration with bounds, CRS, and event time range.
-        lookback_years: Number of years before ``task_info.year`` to include.
-            Same-year fires are also included if their ``DATE_CUR`` is before
-            ``task_info.t_start`` (so a Dec-2024 burn gets picked up when the
-            simulated fire starts Jan-2025, but a concurrent fire does not).
-
-    Returns:
-        DataLayer named ``recent_burn`` containing one float32 raster of shape
-        ``task_info.shape``. Pixel values are the most-recent calendar year (e.g.
-        ``2024.0``) that the pixel was inside a fire perimeter; pixels never burned
-        in the window are ``NaN``. The lookback length is recorded in ``note``.
+    Queries All-Years plus ``_2020s_Read_Only`` when the window touches 2020+; same-year fires
+    are included only if ``DATE_CUR < task_info.t_start``.
     """
     from shapely.geometry import shape
 

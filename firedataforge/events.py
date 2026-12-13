@@ -226,29 +226,7 @@ def _read_fire_cache(path: Optional[str] = DEFAULT_FIRELIST_CACHE) -> dict[str, 
 def _resolve_fire_event(
     event_id: str, record: dict, cache_dir: str = CACHE_DIR
 ) -> FireEvent:
-    """Build a :class:`FireEvent`, applying the bounds and ``t_end`` priorities.
-
-    bounds: ``FEDS GeoPackage perimeter > fire-list bbox > MTBS bbox``.
-    t_end:  ``FEDS GeoPackage progression > record's explicit end date > fallback window``.
-
-    A local FEDS GeoPackage, when present, wins outright: its perimeter extent
-    gives the bounds and its progression gives the active-burning window
-    (``t_start``/``t_end``) -- the growth period, which is tighter than any
-    fire-list end date (FEDS keeps tracking the scar long after it stops growing)
-    and keeps the hourly HRRR / FRP series from spanning that post-growth tail.
-    Without a GeoPackage, an explicit end date from the record is used when present
-    (the example CSV's ``ted``); otherwise -- including the released FEDS-MTBS fire
-    list and the MTBS service, neither of which carries an end date -- ``t_end``
-    falls back to ``t_start`` + :data:`DEFAULT_FIRE_WINDOW_DAYS`, a blind estimate
-    that :func:`get_task_info` flags so downstream consumers know it is approximate.
-    The released fire list's ``bounds`` is the MTBS final-perimeter envelope.
-
-    The returned ``t_start``/``t_end`` are UTC. The GeoPackage path converts on
-    read (:func:`~firedataforge.sources.feds.read_feds_layer`); otherwise the
-    record's dates are converted here: ``Ig_Date``/``tst`` is a local calendar
-    date (its local midnight becomes UTC) and ``Ted``/``ted`` a FEDS half-day
-    label (:func:`~firedataforge.sources.feds.feds_label_to_utc`).
-    """
+    """Build a UTC :class:`FireEvent` (bounds: gpkg > fire-list > MTBS; t_end: gpkg > record > fallback)."""
     year = int(record["year"])
     t_start = record.get("t_start") or datetime(year, 1, 1)
     t_end = record.get("t_end")
@@ -257,13 +235,7 @@ def _resolve_fire_event(
 
     gpkg_path = find_event_gpkg(event_id, year, cache_dir=cache_dir)
     if gpkg_path is not None:
-        # A local FEDS perimeter exists -> bound the window to the actual
-        # perimeter-growth period. This is tighter than any fire-list end date,
-        # which marks when FEDS stopped *tracking* the scar (often months after it
-        # stopped growing) and would otherwise stretch the hourly HRRR / FRP series
-        # across a long post-growth tail. The perimeter extent likewise supersedes
-        # whatever bbox the metadata source carried. Read the perimeter layer once
-        # and share it across both resolvers (resolving the path once, too).
+        # Read the perimeter once; FEDS growth window and extent supersede fire-list bbox/end date.
         perimeter_gdf = read_perimeter_gdf(gpkg_path)
         t_start, t_end = get_fire_progression_dates(
             event_id, year, gpkg_path=gpkg_path, perimeter_gdf=perimeter_gdf)
@@ -272,15 +244,13 @@ def _resolve_fire_event(
         aoi_wkt = get_perimeter_hull_wkt(
             event_id, year, gpkg_path=gpkg_path, perimeter_gdf=perimeter_gdf)
     else:
-        # No GeoPackage: move the record's dates from their sources' conventions
-        # (local ignition date, FEDS end label) to UTC at the fire's longitude.
+        # Convert local ignition date and FEDS end label to UTC at fire longitude.
         if bounds is not None:
             lon = (bounds[0] + bounds[2]) / 2.0
             t_start = local_midnight_to_utc(t_start, lon)
             if t_end is not None:
                 t_end = feds_label_to_utc(t_end, lon)
         if t_end is None:
-            # No explicit end date either -> blind fallback window.
             t_end = t_start + timedelta(days=DEFAULT_FIRE_WINDOW_DAYS)
             log.warning(
                 f"No end date for {event_id} (no FEDS perimeter GeoPackage and no "
@@ -454,66 +424,12 @@ def get_fire_info(
     update_cache: bool = True,
     cache_dir: str = CACHE_DIR,
 ) -> FireEvent:
-    """Resolve fire-event metadata for an MTBS Event ID.
+    """Resolve a :class:`FireEvent` for ``event_id``.
 
-    Overall source priority is ``FEDS GeoPackage > FEDS-MTBS fire list > MTBS fire
-    list > MTBS online``. The GeoPackage ranks first but carries no fire *name*, so
-    the name/acreage come from the first fire-list/online source that has the event
-    (FEDS-MTBS fire list, then the offline MTBS list, then the live service), while
-    the GeoPackage -- when present -- supplies the bounds and the active-burning
-    window, refined in :func:`_resolve_fire_event`.
-
-    The name/acreage chain (sources 1-3 below) is what the setup wizard's step
-    [5/5] configures: :func:`~firedataforge.config.metadata_priority` reads the
-    ticked sources, in the order they were ticked, from
-    ``FIREDATAFORGE_METADATA_PRIORITY`` in ``.env``. Untick a source and it is
-    skipped entirely; the live lookup is always kept as the last resort. With no
-    setting the documented default order below applies. The GeoPackage-driven
-    refinements are unaffected:
-
-    * **bounds:** ``FEDS GeoPackage perimeter > fire-list bbox > MTBS bbox``.
-    * **t_end:** ``FEDS GeoPackage progression > example-list ted > fallback window``.
-
-    A local FEDS GeoPackage, when present, takes precedence for both the bounds
-    and the window: its perimeter extent supersedes any bbox and its progression
-    gives the perimeter-growth window (tighter than any fire-list end date).
-    Otherwise the fire list supplies the bbox and, for the example CSV, an explicit
-    end date; the released GeoPackage list, the offline cache, and the live MTBS
-    service carry a burn-boundary bbox but no end date, so ``t_end`` falls back to
-    the estimated window. If none of the lists has the event but a GeoPackage does,
-    the run still proceeds with the Event ID as the name (source 4 below).
-
-    1. **FEDS-MTBS fire list** -- shipped with the local FEDS archive (from Zenodo):
-       the bundled ``fireslist_examples.csv`` (FEDS perimeter bbox plus both ``tst``
-       and ``ted``; preferred when present) or the released
-       ``fireslist_FEDS25MTBS_2012-2024.geojson`` GeoPackage (MTBS final-perimeter
-       bbox + ``Ig_Date``); no network needed.
-    2. **Offline MTBS cache** -- the self-built ``mtbs_firelist.csv`` grown from
-       prior live lookups (and optionally pre-built with ``--build-firelist``);
-       carries the MTBS burn-boundary bbox.
-    3. **Live MTBS service** (+ Provisional IA supplement) -- queried for the one
-       event and appended to the offline cache for next time.
-    4. **FEDS GeoPackage only** -- if none of the above has the event but a local
-       (or fetchable) ``<event_id>.gpkg`` exists, the run proceeds with the Event
-       ID as the name and the GeoPackage's bounds/window.
-
-    Args:
-        event_id: MTBS Event ID (e.g. ``CA3432611848120191010``).
-        firelist_cache: Path to the offline cache (read + grown). ``None`` disables it.
-        use_mtbs_api: Set ``False`` to skip the network entirely.
-        update_cache: Append newly resolved events to ``firelist_cache``.
-        cache_dir: Cache root for an on-demand FEDS GeoPackage fetch (under its
-            fixed ``FEDS25MTBS`` subfolder) when resolving the bounds/window.
-
-    Returns:
-        FireEvent with name, year, acres, start/end, and lon/lat bounds.
-
-    Raises:
-        RuntimeError: If the event cannot be resolved from any source.
-        OutsideHrrrCoverage: If the fire lies outside every HRRR domain
-            (Hawaii, Puerto Rico); such fires are excluded.
+    Metadata priority follows ``metadata_priority()`` (default ``feds > mtbs > live``),
+    falling back to a local/range-fetched FEDS GeoPackage alone. When a GeoPackage is
+    available, its perimeter extent and growth window always supersede fire-list values.
     """
-    # Sources 1-3, in the order configured by the setup wizard's step [5/5].
     for source in metadata_priority():
         if source == "feds":
             # 1. Local FEDS-MTBS fire list (released GeoPackage or example CSV).
@@ -545,10 +461,7 @@ def get_fire_info(
                             f"Could not append {event_id} to {firelist_cache}: {exc}")
                 return _resolve_fire_event(event_id, record, cache_dir=cache_dir)
 
-    # 4. No fire-list/online metadata, but a local (or fetchable) FEDS GeoPackage
-    #    can still drive the run: it supplies the bounds and the active-burning
-    #    window. The gpkg carries no fire name, so the name defaults to the Event
-    #    ID and the year is taken from the ID.
+    # Fallback: drive the run from the FEDS GeoPackage alone (no fire name).
     year = _year_from_event_id(event_id)
     if year is not None and find_event_gpkg(event_id, year, cache_dir=cache_dir) is not None:
         log.info(
@@ -571,9 +484,7 @@ def get_fire_info(
     )
 
 
-# Default target CRSs: Albers equal-area tuned to each region. EPSG:5070 is
-# defined for the conterminous US; in Alaska it shears shapes badly, so Alaskan
-# fires get the Alaska Albers instead (``--crs`` overrides both).
+# Regional default Albers CRSs (--crs overrides both).
 DEFAULT_CRS = "EPSG:5070"   # NAD83 / Conus Albers
 ALASKA_CRS = "EPSG:3338"    # NAD83 / Alaska Albers
 
@@ -598,23 +509,7 @@ def default_crs_for(bounds: tuple[float, float, float, float]) -> str:
 
 
 def validate_projected_crs(crs: str) -> None:
-    """Raise ``ValueError`` unless ``crs`` is a projected, metre-based CRS.
-
-    ``resolution`` and ``buffer`` are in **metres** and the grid is built by
-    snapping the projected bounds to whole multiples of the resolution, so a
-    geographic CRS whose units are degrees (e.g. ``EPSG:4326``) or a projected
-    CRS in non-metric units (e.g. US-survey-foot State Plane) produces a
-    nonsensical grid and downstream out-of-coverage errors. Validating here lets
-    a bad ``--crs`` fail fast with a clear message instead of a cryptic failure
-    deep inside a layer builder.
-
-    Args:
-        crs: Target coordinate reference system (any pyproj-parseable form).
-
-    Raises:
-        ValueError: If ``crs`` is unparseable, geographic/non-projected, or
-            projected but not in metres.
-    """
+    """Raise ``ValueError`` unless ``crs`` is a projected, metre-based CRS."""
     from pyproj import CRS
     from pyproj.exceptions import CRSError
 
@@ -650,33 +545,7 @@ def get_task_info(
     cache_dir: str = CACHE_DIR,
     aoi_mode: str = "tight",
 ) -> ProcessingTask:
-    """Create a processing task configuration from fire event information.
-
-    Projects the fire's extent into the target CRS, adds a buffer, and calculates
-    the output grid dimensions. The active-burning window (``t_start``, ``t_end``)
-    and the extent are resolved upstream in :func:`get_fire_info` (which applies
-    the GeoPackage > FEDS-MTBS fire list > MTBS fire list > MTBS online priority),
-    so this function consumes them as-is and only re-derives whether ``t_end`` is
-    an estimate.
-
-    Args:
-        fire_info: Fire event information.
-        resolution: Target spatial resolution in meters.
-        buffer: Margin in meters to clear around the fire's extent.
-        crs: Target coordinate reference system; ``None`` picks the
-            regional default (:func:`default_crs_for`).
-        cache_dir: Cache root for an on-demand FEDS GeoPackage fetch (under its
-            fixed ``FEDS25MTBS`` subfolder) used to flag whether ``t_end`` is an
-            estimate.
-        aoi_mode: ``"tight"`` or ``"bbox"``.
-
-    Returns:
-        ProcessingTask object defining the processing parameters.
-
-    Raises:
-        ValueError: If ``crs`` is not a projected, metre-based CRS (see
-            :func:`validate_projected_crs`), or ``aoi_mode`` is not a known mode.
-    """
+    """Build a :class:`ProcessingTask` by projecting bounds, buffering, and snapping to ``resolution``."""
     if resolution <= 0:
         raise ValueError(f"resolution must be positive, got {resolution}")
     if buffer < 0:
@@ -691,11 +560,7 @@ def get_task_info(
 
     t_start, t_end = fire_info.t_start, fire_info.t_end
 
-    # t_end is observation-derived in every case except the blind fallback window,
-    # which get_fire_info sets to exactly t_start + DEFAULT_FIRE_WINDOW_DAYS when
-    # no FEDS perimeter GeoPackage and no fire-list 'ted' exist. Recognise that
-    # case (no GeoPackage + that exact span) so consumers know t_end is approximate
-    # and FEDS-derived perimeter/fireline layers will be skipped.
+    # Flag fallback t_end = t_start + DEFAULT_FIRE_WINDOW_DAYS when no gpkg exists.
     t_end_estimated = (
         find_event_gpkg(fire_info.event_id, fire_info.year, cache_dir=cache_dir) is None
         and t_end == t_start + timedelta(days=DEFAULT_FIRE_WINDOW_DAYS)
@@ -703,9 +568,7 @@ def get_task_info(
 
     use_tight = aoi_mode == "tight" and fire_info.aoi_wkt is not None
     if use_tight:
-        # Project the perimeter's own geometry, then take its extent. Expanding by
-        # ``buffer`` arithmetically (rather than via a geometric buffer) is exact,
-        # so every side clears the fire by exactly that margin before snapping.
+        # Project perimeter hull first, then expand arithmetically by buffer.
         aoi = gpd.GeoSeries([shapely_wkt.loads(fire_info.aoi_wkt)],
                             crs=fire_info.crs).to_crs(crs)
         p_minx, p_miny, p_maxx, p_maxy = aoi.total_bounds

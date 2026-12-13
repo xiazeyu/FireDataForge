@@ -186,23 +186,10 @@ def _remove_event_file(event_dir: str, path: str) -> None:
 def process_single_fire(
     event_id: str, args: ProcessingArgs, show_progress: bool = True
 ) -> dict[str, Any]:
-    """Retrieve and harmonize every available layer for one fire event (fail-soft).
+    """Retrieve and harmonize all available layers for ``event_id`` (fail-soft).
 
-    Each layer is produced independently: a missing dependency (no FEDS archive,
-    no Earth Engine, no FIRMS key) or a failed/maintenance-down service is recorded
-    and skipped without affecting the other layers. Outputs are written under
-    ``args.output_dir/<event_id>/`` as one ``.npz`` per layer plus
-    ``coordinates.npz``, ``task_info.npz``, and a ``task_summary.json`` recording
-    each layer's status (``ok`` / ``skipped`` / ``failed``) and reason.
-
-    Args:
-        event_id: MTBS Event ID to process.
-        args: Processing configuration.
-        show_progress: Show a per-layer progress bar (auto-hidden on a non-TTY).
-            Disabled by :func:`process_batch`, which shows its own per-event bar.
-
-    Returns:
-        The task-summary dict (also persisted to ``task_summary.json``).
+    Writes one ``.npz`` per produced layer plus ``coordinates.npz``, ``task_info.npz``,
+    and ``task_summary.json`` under ``args.output_dir/<event_id>/``.
     """
     summary: dict[str, Any] = {
         "event_id": event_id,

@@ -158,24 +158,7 @@ def download_gee_task(
     resample: Literal['nearest', 'bilinear', 'bicubic'] = 'bilinear',
     source_label: Optional[str] = None,
 ) -> DataLayer:
-    """Download data from a Google Earth Engine ImageCollection.
-    
-    Args:
-        task_info: Task configuration with bounds and resolution.
-        dataset_name: Name for the output data layer.
-        imagecollection: GEE ImageCollection path or list of ee.Image objects.
-        band: Band name to extract.
-        resample: Resampling method ('nearest', 'bilinear', or 'bicubic').
-        source_label: Optional human-readable source identifier (used when
-            ``imagecollection`` is a list of ``ee.Image`` objects so metadata
-            never records raw Python ``repr`` strings).
-    
-    Returns:
-        DataLayer containing the downloaded array.
-    
-    Raises:
-        ValueError: If the ROI is outside the collection coverage.
-    """
+    """Download and resample a band from a GEE ImageCollection (or list of ``ee.Image``)."""
 
     log.info(
         f"Downloading {dataset_name} data for event_id: {task_info.event_id} "
@@ -656,24 +639,7 @@ S2_MASKED_SCL = (3, 8, 9, 10, 11)
 
 
 def download_sentinel2_rgb(task_info: ProcessingTask) -> DataLayer:
-    """Download a pre-fire Sentinel-2 L2A true-color composite.
-
-    Per-pixel median of the clear observations (cloud, shadow and snow masked
-    with the SCL band) in the 180 days before ignition. Pixels with no clear
-    view in that window take the median of the clear observations in the 365
-    days before ignition, then of all observations in those 365 days. No scene
-    from the ignition date onwards is used, so the burn scar never shows.
-
-    Args:
-        task_info: Task configuration with bounds and resolution.
-
-    Returns:
-        DataLayer containing RGB sentinel2_rgb imagery as (H, W, 3) array.
-
-    Raises:
-        LayerUnavailable: If no low-cloud scene exists in the year before
-            ignition (fires before ~2016).
-    """
+    """Download a pre-ignition Sentinel-2 L2A RGB median mosaic (180 d clear, fallback 365 d clear/all)."""
     log.info(f"Downloading pre-fire Sentinel-2 L2A mosaic for event_id: {task_info.event_id}")
     _ensure_ee_initialized()
 

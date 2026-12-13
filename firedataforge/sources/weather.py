@@ -28,13 +28,7 @@ from firedataforge.schemas import DataLayer, ProcessingTask
 xr.set_options(use_new_combine_kwarg_defaults=True)
 log = logging.getLogger(__name__)
 
-# HRRR is clipped/reprojected to approximately this resolution (m) rather than the
-# 30 m task grid. HRRR's native grid is ~3 km, so resampling an hourly time series
-# to 30 m would inflate file size ~250x without adding spatial information. The
-# weather layers therefore sit on their own coarser grid, spanning exactly the same
-# bounds as the task grid; Each weather layer
-# records the nominal value in ``current_resolution`` and the exact per-axis cell
-# size in ``note['grid']``.
+# Nominal resolution (m) for weather layers; spans task bounds on a coarser grid than 30 m.
 HRRR_OUTPUT_RESOLUTION = 500
 
 
@@ -130,16 +124,7 @@ def _north_angle(crs: CRS, lons: np.ndarray, lats: np.ndarray) -> np.ndarray:
 
 
 def _wind_rotation(task_info: ProcessingTask, domain: HrrrDomain) -> tuple[np.ndarray, np.ndarray]:
-    """``(cos, sin)`` per weather-grid cell turning HRRR winds into task-grid winds.
-
-    HRRR's u/v are relative to its own grid (GRIB flag), whose north differs
-    from the task grid's by an angle that varies across the domain: under
-    1.5 degrees between CONUS HRRR and EPSG:5070, but 14-24 degrees between
-    HRRR-Alaska's polar stereographic grid and EPSG:5070 in Alaska. Rotating
-    by the difference of the two north angles yields components along the task
-    grid's own axes (u toward +x / increasing column, v toward +y / up the
-    image), which is what a consumer working on the raster needs.
-    """
+    """Per-cell ``(cos, sin)`` rotating grid-relative HRRR u/v onto task CRS axes (+x right, +y up)."""
     height, width, transform = _weather_grid(task_info)
     cols, rows = np.meshgrid(np.arange(width) + 0.5, np.arange(height) + 0.5)
     xs, ys = transform * (cols, rows)
@@ -162,28 +147,9 @@ def clip_hrrr_to_task(
     target_resolution: int = HRRR_OUTPUT_RESOLUTION,
     grid_crs: Optional[CRS] = None,
 ) -> xr.Dataset:
-    """Clip and reproject HRRR data to match task bounds.
+    """Reproject and clip an HRRR xarray Dataset to ``task_info.bounds`` at nominal ``target_resolution`` (m).
 
-    Transforms HRRR data from its native grid projection (CONUS Lambert
-    Conformal Conic or HRRR-Alaska Polar Stereographic) to the task CRS and
-    clips to the task bounds.
-
-    The output grid spans exactly ``task_info.bounds``: the cell count is
-    ``target_resolution`` rounded to whole cells and the cell size is then the
-    extent divided by that count, so ``target_resolution`` is nominal (typically
-    within a few percent) and the grid tiles the bounds without remainder.
-
-    Args:
-        hrrr_data: HRRR xarray Dataset from Herbie.
-        task_info: Task configuration with bounds and CRS.
-        target_resolution: Nominal output resolution in meters.
-        grid_crs: Native grid CRS (preferred: :attr:`HrrrDomain.crs`). Falls
-            back to ``hrrr_data.rio.crs`` when omitted; deliberately avoids
-            ``hrrr_data.herbie.crs``, whose CF round-trip drops
-            ``latitude_of_projection_origin=90`` for HRRR-Alaska.
-
-    Returns:
-        Reprojected and clipped xarray Dataset.
+    Prefer ``grid_crs=domain.crs`` (avoids Herbie's CF round-trip bug on HRRR-Alaska polar stereographic).
     """
 
     assert "x" in hrrr_data.dims and "y" in hrrr_data.dims, (
@@ -248,12 +214,7 @@ def clip_hrrr_to_task(
 
 
 def _weather_grid_note(task_info: ProcessingTask, shape: tuple[int, int]) -> dict:
-    """Exact cell size of the weather grid, recorded alongside the nominal one.
-
-    Derived the same way a consumer must -- from the shared task bounds and the
-    array's own shape (see :class:`firedataforge.schemas.GeoReference`) -- so writing it out
-    doubles as an in-code statement of that contract.
-    """
+    """Exact weather-grid pixel sizes derived from ``task_info.bounds`` and ``shape``."""
     minx, miny, maxx, maxy = task_info.bounds
     height, width = shape
     return {
@@ -300,38 +261,9 @@ def download_hrrr(
     delta_hour: int = 1,
     batch_size: int = 4,
 ) -> list[DataLayer]:
-    """Download HRRR weather data (humidity and wind) for the fire duration.
+    """Download HRRR (CONUS hourly / AK 3-hourly) ``r2``, ``u10``, ``v10`` rotated to task CRS.
 
-    Downloads analyses from NOAA's High-Resolution Rapid Refresh model
-    including relative humidity (r2) and wind components (u10, v10): hourly
-    from CONUS HRRR, or every 3 h from HRRR-Alaska for Alaskan fires
-    (:func:`hrrr_domain_for`). Winds are rotated onto the task grid's axes
-    (:func:`_wind_rotation`).
-
-    For older HRRR data where RH:2m is not available, relative humidity is
-    calculated from 2m temperature (TMP) and 2m dewpoint temperature (DPT)
-    using the Magnus formula.
-
-    Args:
-        task_info: Task configuration with time range and bounds.
-        cache_dir: Cache root for on-the-fly downloads; GRIB files are cached
-            under its fixed ``herbie`` subfolder.
-        delta_hour: Time interval between downloads in hours (at least the
-            domain's cycle, 3 h for HRRR-Alaska).
-        batch_size: Number of parallel downloads (default: 4, recommended: 4-8).
-
-    Returns:
-        List of DataLayer for r2, u10, and v10 variables.
-
-    Raises:
-        ValueError: If no data could be downloaded, or no HRRR domain covers
-            the task (event resolution already excludes such fires).
-
-    Note:
-        Batch size recommendations:
-        - 4: Conservative, lower memory usage, stable on slower connections
-        - 8: Good balance of speed and reliability
-        - 12+: May hit rate limits or cause memory issues
+    Falls back to computing RH from 2 m TMP/DPT (Magnus formula) when RH:2m is absent.
     """
     log.info(f"Downloading HRRR data for event_id: {task_info.event_id}")
 

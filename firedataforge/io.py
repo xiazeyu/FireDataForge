@@ -1,36 +1,8 @@
-"""Persistence of harmonized layers (``.npz``) and grid coordinates.
+"""Pickle-free ``.npz`` layer persistence and grid coordinate writer.
 
-Each layer is one compressed ``.npz`` under ``output_dir/<event_id>/``, holding
-raw arrays alongside a single JSON metadata string. Nothing is pickled, so
-consumers load an event with a plain ``np.load`` -- no ``allow_pickle``, no need
-to import this package, and no code execution from data files.
-
-Inside a layer file:
-
-- ``data`` -- the frames stacked into one ``(T, ...)`` array, when every frame
-  shares a shape and dtype (the common case: ``(T, H, W)``).
-- ``data_000``, ``data_001``, ... -- one array per frame, when frames differ in
-  shape (e.g. ``coordinates``, whose x and y axes have different lengths).
-- ``meta`` -- a 0-d string array holding the JSON-encoded :class:`DataLayer`
-  metadata (``timestamps``, ``source``, ``categories``, ``georeference``,
-  ``note``, ...) plus a ``layout`` field naming which of the two above applies.
-  Layers whose payload is not an array at all (``task_info``) carry it here too,
-  under ``layout="json"``.
-
-``datetime``, ``tuple``, and integer-keyed ``dict`` values round-trip exactly
-via a small tagged-JSON codec (see :func:`_encode` / :func:`_decode`), so a
-loaded :class:`DataLayer` is indistinguishable from the saved one.
-
-Reading a layer without this package installed:
-
-    import json, numpy as np
-    f = np.load("output/<event_id>/elevation.npz")
-    cube = f["data"]                       # (T, H, W)
-    meta = json.loads(str(f["meta"]))      # source, unit, note, ...
-
-FireDataForge 0.1 wrote a pickled ``.npy`` per layer instead. Those files are
-still readable (see :func:`load_numpy`); :func:`convert_legacy_dir` rewrites an
-existing output tree in the current format.
+Each file stores ``meta`` (tagged JSON) plus either stacked ``data`` ``(T, ...)``
+or ragged ``data_000``..``data_NNN`` arrays. Legacy 0.1 pickled ``.npy`` files
+remain readable via :func:`load_numpy`.
 """
 
 import glob
@@ -49,25 +21,13 @@ from firedataforge.schemas import DataLayer, GeoReference, ProcessingTask
 
 log = logging.getLogger(__name__)
 
-#: Extension for layer files written by :func:`save_numpy`.
 DATA_EXT = ".npz"
-
-#: FireDataForge 0.1 extension: a pickled ``asdict(DataLayer)`` in a 0-d object
-#: array. Still readable, so existing output trees keep working.
-LEGACY_EXT = ".npy"
-
-#: Layers that describe the event rather than carrying a raster of their own.
+LEGACY_EXT = ".npy"  # 0.1 pickled format (still readable)
 NON_RASTER_LAYERS = ("task_info", "coordinates")
-
-# Marker key for the tagged-JSON codec. Namespaced so it cannot collide with a
-# real key in a source's free-form ``note`` dict.
-_TYPE_KEY = "__fdf_type__"
+_TYPE_KEY = "__fdf_type__"  # tagged-JSON marker
 
 
-# --------------------------------------------------------------------------
-# Tagged-JSON codec: exact round-trip for the types that appear in DataLayer
-# metadata, using only JSON primitives (no pickle).
-# --------------------------------------------------------------------------
+# Tagged-JSON codec for DataLayer metadata (no pickle).
 
 def _encode(obj: Any) -> Any:
     """Convert ``obj`` into JSON-serializable form, tagging non-JSON types."""
@@ -238,16 +198,8 @@ def layer_files(event_dir: str, include_non_raster: bool = False, *,
 
 
 def _load_legacy_npy(filepath: str) -> DataLayer:
-    """Load a FireDataForge 0.1 pickled ``.npy`` layer.
-
-    Kept so 0.1 output trees stay readable. This path requires
-    ``allow_pickle=True`` and therefore only belongs on files you generated
-    yourself -- never on a layer file from an untrusted source. Re-run the event,
-    or use :func:`convert_legacy_dir`, to move to the pickle-free ``.npz``.
-    """
+    """Load a trusted 0.1 pickled ``.npy`` layer (uses ``allow_pickle=True``)."""
     loaded_dict = np.load(filepath, allow_pickle=True).item()
-    # asdict() flattened nested dataclasses to dicts on save; rehydrate the
-    # typed GeoReference here so loads round-trip to the same types as saves.
     geo = loaded_dict.get("georeference")
     if isinstance(geo, dict):
         loaded_dict["georeference"] = GeoReference(**geo)
@@ -255,20 +207,7 @@ def _load_legacy_npy(filepath: str) -> DataLayer:
 
 
 def load_numpy(filepath: str) -> DataLayer:
-    """Load a processed layer from disk.
-
-    Reads the ``.npz`` format written by :func:`save_numpy` **without**
-    ``allow_pickle``. FireDataForge 0.1's pickled ``.npy`` files are still
-    accepted (see :func:`_load_legacy_npy`); either extension resolves to
-    whichever file exists, so ``load_numpy('.../elevation.npy')`` finds
-    ``elevation.npz``.
-
-    Args:
-        filepath: Path to the layer file.
-
-    Returns:
-        DataLayer object with loaded data.
-    """
+    """Load a ``.npz`` (or legacy ``.npy``) layer, resolving sibling extensions."""
     path = resolve_path(filepath)
     if path.endswith(LEGACY_EXT):
         return _load_legacy_npy(path)
@@ -302,18 +241,7 @@ def load_numpy(filepath: str) -> DataLayer:
 
 
 def convert_legacy_dir(root: str, remove_originals: bool = False) -> int:
-    """Rewrite every FireDataForge 0.1 ``.npy`` layer under ``root`` as ``.npz``.
-
-    Walks ``root`` recursively, so it accepts either one event directory or a
-    whole ``output/`` tree. Layers that already have a ``.npz`` are skipped.
-
-    Args:
-        root: Event directory, or a directory of event directories.
-        remove_originals: Delete each ``.npy`` once its ``.npz`` is written.
-
-    Returns:
-        Number of layers converted.
-    """
+    """Recursively convert 0.1 ``.npy`` layers under ``root`` to ``.npz`` (skips existing)."""
     converted = 0
     for path in sorted(glob.glob(os.path.join(root, "**", f"*{LEGACY_EXT}"),
                                  recursive=True)):
@@ -334,50 +262,19 @@ def save_coordinates(
     task_info: ProcessingTask,
     output_dir: str = 'output'
 ) -> None:
-    """Save pixel-center coordinate arrays and CRS for the task grid.
-
-    Writes ``coordinates.npz`` into ``output_dir/event_id/`` containing a
-    :class:`DataLayer` with:
-
-    - ``data[0]``: 1-D array of x (easting/longitude) pixel-center coordinates,
-      shape ``(width,)``.
-    - ``data[1]``: 1-D array of y (northing/latitude) pixel-center coordinates,
-      shape ``(height,)``, ordered top-to-bottom to match raster row order.
-    - ``georeference``: a :class:`~firedataforge.schemas.GeoReference` with ``crs`` (short id,
-      e.g. ``"EPSG:5070"``), ``crs_wkt`` / ``crs_proj4`` / ``crs_epsg``
-      (self-contained CRS definitions for archival / custom-CRS use),
-      ``bounds`` (minx, miny, maxx, maxy), ``shape`` (height, width),
-      ``resolution``, and ``transform`` (affine coefficients
-      ``a, b, c, d, e, f``).
-
-    The two axes have different lengths, so this layer uses the ``ragged``
-    layout on disk: ``data_000`` is x and ``data_001`` is y.
-
-    These coordinates correspond to the same grid every other layer is sampled
-    on, so researchers can wrap arrays directly into ``xarray`` or re-project
-    them using the saved CRS for publication-quality figures.
-
-    Args:
-        task_info: Task configuration with ``bounds``, ``shape``, and ``crs``.
-        output_dir: Base output directory.
-    """
+    """Save 1-D pixel-center coordinates ``[x, y]`` (top-to-bottom y) and ``GeoReference``."""
     minx, miny, maxx, maxy = task_info.bounds
     height, width = task_info.shape
 
     px = (maxx - minx) / width if width else 0.0
     py = (maxy - miny) / height if height else 0.0
 
-    # Pixel-center coordinates. Y is top-to-bottom (north -> south) to match
-    # rasterio/numpy row-major raster ordering used elsewhere in the pipeline.
     x = minx + (np.arange(width) + 0.5) * px
     y = maxy - (np.arange(height) + 0.5) * py
 
-    # Affine transform (from_origin equivalent): pixel (col, row) -> (x, y).
     transform = (px, 0.0, minx, 0.0, -py, maxy)
 
-    # Self-contained CRS info so consumers don't need an EPSG lookup or
-    # network access to reconstruct the projection (useful for archival,
-    # custom CRSes, or environments without a PROJ database).
+    # Embed self-contained CRS info (WKT/PROJ4/EPSG) for offline/archival reads.
     try:
         from pyproj import CRS as _CRS
         _crs_obj = _CRS.from_user_input(task_info.crs)

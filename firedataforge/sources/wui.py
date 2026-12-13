@@ -282,31 +282,10 @@ def download_globalwui(
     base_dir: str = DEFAULT_GLOBALWUI_DIR,
     cache_dir: str = CACHE_DIR,
 ) -> DataLayer:
-    """Download Global Wildland-Urban Interface (WUI) data.
+    """Load/stream Global WUI (10 m EQUI7) tiles intersecting ``task_info`` into a uint8 ``wui`` layer.
 
-    The Global WUI dataset maps the interface between human settlements and
-    wildland vegetation at 10m resolution. Data is organized in EQUI7 tiles.
-
-    Only the EQUI7 tiles intersecting the event are needed. Any tile missing
-    from ``base_dir`` is streamed directly out of the remote continent archive
-    via HTTP range requests (~32 KB per tile) and cached locally, so the full
-    ~3.8 GB archive never has to be downloaded.
-
-    Reference:
-        Schug, F. et al. (2023). The global wildland–urban interface.
-        Nature. https://doi.org/10.1038/s41586-023-06320-0
-
-    Args:
-        task_info: Task configuration with bounds and resolution.
-        base_dir: Base directory for the user-managed Global WUI archive.
-        cache_dir: Cache root for on-the-fly downloads; streamed tiles are
-            cached under its fixed ``GlobalWUI`` subfolder.
-
-    Returns:
-        DataLayer containing WUI class values (uint8, 1-8).
-
-    Raises:
-        FileNotFoundError: If required tiles are not found.
+    Checks ``base_dir`` first, then ``<cache_dir>/GlobalWUI``; missing tiles are byte-range
+    streamed from the remote NA.zip archive.
     """
     log.info(f"Processing Global WUI data for event_id: {task_info.event_id}")
 

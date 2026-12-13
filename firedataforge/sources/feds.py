@@ -128,32 +128,13 @@ def geometries_are_equal(geom1, geom2, threshold: float = 1e-4) -> bool:
         return False
 
 
-# --- FEDS time labels -> UTC ---------------------------------------------------
-# FEDS (fireatlas) stamps each half-day step ``t`` with the UTC date of its VIIRS
-# detections and a nominal hour: 00:00 for the night overpass (~01:30 local solar
-# time) and 12:00 for the day overpass (~13:30 local solar time). The hour is a
-# label, not a clock time: read as UTC it is ~9.5 h early in California. Every
-# FEDS time FireDataForge reads (perimeter, fireline, firepix) is converted to
-# the UTC time of that overpass at the fire's longitude, rounded to the hour so
-# it lands on the hourly HRRR clock. Checked against FIRMS acquisition times
-# (UTC): Palisades 2025 detections that FEDS put in the 12:00 steps were taken
-# 19:46-21:52 UTC (stamped 21:00), those in the 00:00 steps 08:48-10:47 UTC
-# (stamped 09:00).
+# FEDS labels (UTC date + nominal 00:00 night / 12:00 day) -> UTC overpass times.
 FEDS_OVERPASS_HOURS = 1.5  # nominal VIIRS overpasses: 01:30 / 13:30 local solar
-# Detections of one FEDS step lie within a few hours of its UTC stamp and steps
-# are 12 h apart, so anything within half a step of a stamp belongs to it.
 FEDS_HALF_STEP = timedelta(hours=6)
 
 
 def feds_label_to_utc(label: datetime, lon: float) -> datetime:
-    """UTC overpass time of a FEDS half-day label at longitude ``lon``.
-
-    ``label + 1.5 h - lon/15 h``, rounded to the hour. A step only holds
-    detections from the label's UTC date, so the result is capped at the end of
-    that date (this matters only west of ~157.5 W, e.g. western Alaska, where
-    the day overpass falls after 00:00 UTC). FEDS-MTBS covers the US, where this
-    holds; it is not meant for the eastern hemisphere.
-    """
+    """Convert a FEDS half-day label to UTC overpass hour (capped at label's UTC day end)."""
     label = pd.Timestamp(label).to_pydatetime()
     shift = timedelta(hours=math.floor(FEDS_OVERPASS_HOURS - lon / 15.0 + 0.5))
     end_of_day = datetime.combine(label.date(), datetime.min.time()) + timedelta(days=1)
@@ -191,12 +172,7 @@ def read_feds_layer(gpkg_path: str, layer: str, utc: bool = True) -> gpd.GeoData
 
 
 def read_perimeter_gdf(gpkg_path: str, utc: bool = True) -> gpd.GeoDataFrame:
-    """Read a GeoPackage's ``perimeter`` layer (``t`` in UTC; see :func:`read_feds_layer`).
-
-    A single entry point so the event-resolution path can read the layer once and
-    share it across the progression-date and bounds helpers (which would otherwise
-    each re-read the same file).
-    """
+    """Read a GeoPackage's ``perimeter`` layer (``t`` in UTC when ``utc=True``)."""
     return read_feds_layer(gpkg_path, 'perimeter', utc=utc)
 
 
@@ -207,28 +183,7 @@ def get_fire_progression_dates(
     cache_dir: str = CACHE_DIR,
     perimeter_gdf: Optional[gpd.GeoDataFrame] = None,
 ) -> tuple[datetime, datetime]:
-    """Find the actual fire progression dates from FEDS25MTBS perimeter data.
-
-    Analyzes consecutive perimeters to find when the fire actually starts
-    progressing (first change) and when it stops (last change). Uses a
-    tolerance-based comparison to filter out floating-point noise.
-
-    Args:
-        event_id: Event ID to look up.
-        year: Year of the fire event.
-        gpkg_path: Resolved GeoPackage path, if the caller already located it
-            (e.g. a bulk build holding a prebuilt index); skips the per-fire scan.
-        cache_dir: Cache root for an on-demand GeoPackage fetch (under its fixed
-            ``FEDS25MTBS`` subfolder) when the fire is not present locally.
-        perimeter_gdf: Pre-read ``perimeter`` layer; pass it to avoid re-reading
-            the file when the caller already holds it (see :func:`read_perimeter_gdf`).
-
-    Returns:
-        Tuple of (t_start, t_end) representing the actual fire progression period.
-
-    Raises:
-        FileNotFoundError: If no matching GeoPackage exists under the data root.
-    """
+    """Return ``(t_start, t_end)`` spanning first-to-last perimeter growth in FEDS."""
     if perimeter_gdf is None:
         if gpkg_path is None:
             gpkg_path = find_event_gpkg(event_id, year, cache_dir=cache_dir)
@@ -532,42 +487,10 @@ def process_fireline(
     cache_dir: str = CACHE_DIR,
     timestamps: Optional[Sequence[datetime]] = None,
 ) -> DataLayer:
-    """Process FEDS25MTBS fireline data into rasterized time series.
+    """Rasterize FEDS active firelines buffered to ``width`` (m) onto the observed perimeter axis.
 
-    The fireline is not an independent cadence: FEDS derives it from the same
-    12-hourly snapshots as the perimeter, and each line marks the perimeter
-    segments that advanced since the previous snapshot. This layer therefore
-    rides the ``burn_perimeter`` axis rather than one of its own -- frame ``k``
-    holds every fireline observed in ``(timestamps[k-1], timestamps[k]]``,
-    buffered by half of ``width`` into a corridor and rasterized onto the task
-    grid. Frame 0 also takes anything observed at or before ``timestamps[0]``.
-    A frame with no observation in its interval is an empty mask, which is what
-    the fireline layer means: nothing advanced.
-
-    Sharing the axis is what keeps the two layers paired. Filtering the fireline
-    on its own (the previous behaviour) dropped different frames than the
-    perimeter filter did, so for about a third of the archive's fires the two
-    ``.npz`` files came out on different clocks -- typically off by one frame,
-    because a fire's first perimeter has no fireline at all.
-
-    Args:
-        task_info: Task configuration with event details and grid parameters.
-        width: Total width of the fireline corridor in meters.
-        cache_dir: Cache root for an on-demand GeoPackage fetch (under its fixed
-            ``FEDS25MTBS`` subfolder) when the fire is not present locally.
-        timestamps: Axis to emit on. Defaults to the ``burn_perimeter`` axis read
-            from the same GeoPackage. Pass the *observed* perimeter timestamps,
-            not an SDF-interpolated axis: a synthetic in-between perimeter has no
-            observed fireline, and emitting empty masks there would assert a
-            quiet front that was never observed. On a subset axis the layer stays
-            correct for the "most recent frame <= t" cursor every consumer uses.
-
-    Returns:
-        DataLayer containing boolean rasters, one per timestamp on the axis.
-        Empty (no frames) when the fire has no fireline in the window at all.
-
-    Raises:
-        AssertionError: If the GeoPackage file doesn't exist.
+    Frame ``k`` buckets firelines in ``(axis[k-1], axis[k]]`` (frame 0 also includes ``<= axis[0]``);
+    intervals without observations emit empty masks. Pass observed (non-interpolated) timestamps.
     """
     log.info(f"Processing fireline for event_id: {task_info.event_id}")
 
@@ -661,28 +584,10 @@ def process_fireline_max_frp(
     fireline_data: DataLayer,
     frp_data: DataLayer,
 ) -> DataLayer:
-    """Assign per-segment maximum nearby FRP to fireline pixels.
+    """Paint each connected fireline segment with the max raw FRP (MW) within 375 m.
 
-    For each fireline timestep, identifies disconnected fireline segments
-    via connected-component labelling.  For each segment, dilates its mask
-    by 375 m to capture nearby FRP values, takes the maximum FRP within
-    that dilated region, and assigns it uniformly to every pixel of that
-    segment.  Different segments receive independent max-FRP values.
-    Pixels outside the fireline mask are set to zero. Each fireline frame uses
-    the FRP of its own overpass: day frames get day FRP, night frames night FRP.
-    If that overpass has no detection, it uses the latest earlier one, never a
-    later one; a frame with no such raster is all zeros.
-
-    Args:
-        task_info: Task configuration with grid parameters.
-        fireline_data: DataLayer from process_fireline (boolean masks).
-        frp_data: per-pixel max raw FRP rasters (MW) from
-                  process_fireline_frp_points -- true observed intensities, not the
-                  mass-preserving splat whose pixels are shares of a detection's FRP.
-
-    Returns:
-        DataLayer containing float32 rasters with per-segment
-        max-FRP values, in MW.
+    Matches each fireline frame to the latest FRP raster at or before ``fl_time + 6 h``
+    (never a later overpass).
     """
     from scipy.ndimage import binary_dilation, find_objects, label
 
@@ -720,11 +625,7 @@ def process_fireline_max_frp(
     result_timestamps = []
 
     for fl_mask, fl_time in zip(fireline_masks, fireline_ts):
-        # Latest FRP raster observed by this fireline's FEDS step: stamped no
-        # later than half a step after it. Never a later overpass -- a night
-        # fireline (~09:00 UTC in California) is about as close to the next
-        # day pass as to the previous one, and taking the next would leak the
-        # future into a frame meant to seed a forecast.
+        # Latest FRP raster from this or an earlier overpass (never a future pass).
         best_idx = None
         for idx, ft in enumerate(frp_ts):
             if ft <= fl_time + FEDS_HALF_STEP and (

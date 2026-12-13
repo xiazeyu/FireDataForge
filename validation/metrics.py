@@ -65,25 +65,10 @@ _GEE_TILE = 512
 
 
 def _native_reference(layer: str, georef, reducer: str, layer_obj: Optional[DataLayer] = None):
-    """Native-resolution source for ``layer`` aggregated onto ``georef``'s grid.
+    """Aggregate native-resolution reference for ``layer`` onto ``georef`` via ``reducer`` (``mode``/``mean``).
 
-    Re-fetches the layer's native source over the event footprint and aggregates it
-    to the output grid with ``reducer`` -- ``"mode"`` (majority) for categorical
-    layers, ``"mean"`` for continuous ones -- via Earth Engine's area-weighted
-    :meth:`reduceResolution`. Because this is an *independent* aggregation of the
-    native pixels, comparing it against the pipeline output (which point-samples the
-    source through nearest/bilinear resampling) measures real resampling fidelity
-    instead of being tautological.
-
-    For ``elevation``, mirrors the pipeline's 3DEP 1 m + 10 m mosaic provenance
-    (skipping empty collections instead of calling ``.first()`` on an empty
-    1 m collection in Alaska or gap regions).
-
-    ``wui`` is dispatched to :func:`_wui_native_reference` (GlobalWUI raster tiles,
-    not Earth Engine); ``landcover`` / ``elevation`` use the Earth Engine path below.
-
-    Returns the aggregated array (same shape as the grid), or ``None`` if the layer
-    has no registered native source or its backend is unavailable / unconfigured.
+    Uses GlobalWUI tiles for ``wui`` and Earth Engine ``reduceResolution`` (tiled) for ``landcover``/``elevation``.
+    Returns ``None`` if unsupported or backend is unavailable.
     """
     if reducer not in ("mode", "mean") or georef is None:
         return None
@@ -280,28 +265,7 @@ def _expected_ingrid_splat(x: np.ndarray, y: np.ndarray, values: np.ndarray,
 
 
 def frp_conservation(event_dir: str) -> dict:
-    """Radiative-power conservation of the mass-preserving Gaussian splat.
-
-    Reloads the event's VIIRS active-fire points (the same source the pipeline used),
-    re-splats them onto the grid *without* perimeter masking to isolate the splat
-    operator, and compares the rasterized total against two references.
-
-    ``rel_error`` is measured against the summed point FRP, so it is the fraction
-    lost at the grid edge. Footprints near the boundary can still be clipped
-    with the default 600 m AOI buffer.
-    On its own it cannot distinguish a correct edge loss from a broken operator: an
-    implementation that renormalizes by the in-bounds weights alone drives it to
-    ~0 by piling the off-grid mass back onto the boundary cells.
-
-    ``rel_error_vs_expected`` is therefore the real assertion. It compares the
-    raster against ``expected_ingrid_mw`` -- each detection's FRP times the in-grid
-    fraction of its Gaussian mass, computed independently in
-    :func:`_expected_ingrid_splat` -- and must be ~0.
-
-    Returns ``{"point_sum_mw", "raster_integral_mw", "rel_error",
-    "expected_ingrid_mw", "rel_error_vs_expected"}`` or ``{}`` when the task
-    metadata or fire points are unavailable.
-    """
+    """Verify unmasked Gaussian-splat FRP conservation against raw sum (``rel_error``) and independent in-grid mass (``rel_error_vs_expected``)."""
     task = _task_from_event(event_dir)
     if task is None:
         return {}

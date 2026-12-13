@@ -120,24 +120,10 @@ def _read_on_grid(
 
 
 def download_landfire(task_info: ProcessingTask) -> list[DataLayer]:
-    """Download pre-fire canopy bulk density and canopy cover.
+    """Download newest pre-fire LANDFIRE CBD and CC (int16) from USGS image services.
 
-    The version is the newest one from before the ignition year
-    (:func:`select_landfire_version`). Cells LF2016 does not map because they lie
-    across the border are filled from :data:`LANDFIRE_FILL_VERSION`; cells no
-    version maps (open ocean) are 0.
-
-    Args:
-        task_info: Task configuration with bounds and resolution.
-
-    Returns:
-        List of DataLayer (int16) for canopy bulk density and canopy cover.
-        ``note`` records ``landfire_version``, ``pre_fire`` (whether all sources
-        predate the fire), ``coverage`` (mapped fraction of the grid) and, when
-        cells were filled, ``filled_from`` and ``filled_fraction``.
-
-    Raises:
-        LayerUnavailable: If LANDFIRE maps no cell of the grid.
+    Unmapped cells in older versions are filled from :data:`LANDFIRE_FILL_VERSION`
+    (recorded in ``note``); unmapped ocean/border cells become 0.
     """
     version, pre_fire = select_landfire_version(task_info.ignition.year)
     log.info(f"Downloading LANDFIRE LF{version} data for event_id: {task_info.event_id}")
