@@ -47,12 +47,12 @@ python benchmark/run_benchmark.py
 ```
 
 > [!WARNING]
-> A **cold** run deletes the software-managed cache listed in `CACHES` (the whole
-> `cache/` directory — HRRR GRIBs, Global WUI tiles, FIRMS slices, the MTBS fire
-> list, any range-fetched fires) before each repetition. It is re-downloaded
-> automatically on the next run, but the first forge afterwards will be slower
-> while it repopulates. The user-managed `datasets/` bucket (e.g. the downloaded
-> `FEDS25MTBS` dataset) is never touched.
+> A **cold** run deletes the benchmark's own cache, `benchmark/_cache/` (HRRR GRIBs,
+> Global WUI tiles, FIRMS slices, the MTBS fire list, any range-fetched fires),
+> before each repetition. The benchmark passes this directory to every run via
+> `--cache_dir`, so the top-level `cache/` used by normal runs is neither read nor
+> wiped. The user-managed `datasets/` bucket (e.g. the downloaded `FEDS25MTBS`
+> dataset) is never touched.
 
 ## Configuration
 
@@ -62,7 +62,8 @@ Edit the constants at the top of `run_benchmark.py`:
 | -------- | ------- | ------- |
 | `COLD_REPS` | `3` | cold repetitions per event |
 | `WARM_REPS` | `3` | warm repetitions per event |
-| `CACHES` | `[<repo>/cache]` | filesystem paths wiped before each cold rep — the whole software-managed `cache/` directory (HRRR GRIBs, Global WUI tiles, FIRMS slices, the MTBS fire list, range-fetched fires) |
+| `BENCH_CACHE` | `<repo>/benchmark/_cache` | cache directory passed to every run via `--cache_dir` |
+| `CACHES` | `[BENCH_CACHE]` | filesystem paths wiped before each cold rep |
 
 To benchmark a different set of events, edit `../events.txt`
 (one event ID per line).
@@ -86,7 +87,7 @@ run produced one. Per-run stdout/stderr is captured under `logs/`, and the heavy
 `.npz` cube outputs written under `out/` are deleted after each run once the
 summary has been recorded.
 
-`results.jsonl`, `logs/`, and `out/` are generated artifacts and are
+`results.jsonl`, `logs/`, `out/`, and `_cache/` are generated artifacts and are
 git-ignored — only this README and the script are committed.
 
 > **Timings published before the tight-AOI default are not comparable.** The

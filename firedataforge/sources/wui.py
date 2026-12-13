@@ -3,6 +3,7 @@
 import logging
 import math
 import os
+import re
 import shutil
 import struct
 import tempfile
@@ -54,8 +55,8 @@ GLOBALWUI_CACHE_DIR = os.path.join(CACHE_DIR, GLOBALWUI_CACHE_NAME)
 GLOBALWUI_ZIP_URL = "https://geoserver.silvis.forest.wisc.edu/geodata/globalwui/NA.zip"
 GLOBALWUI_ZIP_PREFIX = "NA"  # internal path prefix inside the zip (e.g. NA/X..._Y.../WUI.tif)
 
-# Parsed central directories, keyed by zip URL: {name: (method, csize, local_offset)}.
-_globalwui_zip_index: dict[str, dict[str, tuple[int, int, int]]] = {}
+# Parsed central directories, keyed by zip URL: {name: (method, csize, local_offset, crc)}.
+_globalwui_zip_index: dict[str, dict[str, tuple[int, int, int, int]]] = {}
 
 
 def _http_range(url: str, start: int, end: Optional[int] = None) -> bytes:
@@ -70,14 +71,31 @@ def _http_range(url: str, start: int, end: Optional[int] = None) -> bytes:
         rng = f"bytes={start}-{end if end is not None else ''}"
     req = urllib.request.Request(url, headers={"Range": rng})
     with urllib.request.urlopen(req, timeout=120) as resp:
-        return resp.read()
+        if resp.status != 206:
+            raise ValueError(f"Expected HTTP 206 for {rng}, got {resp.status}")
+        content_range = resp.headers.get("Content-Range", "")
+        match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", content_range, re.IGNORECASE)
+        if not match:
+            raise ValueError(f"Invalid Content-Range: {content_range}")
+        first, last, size = map(int, match.groups())
+        expected_first = max(0, size + start) if start < 0 else start
+        expected_last = size - 1 if start < 0 or end is None else end
+        if (first != expected_first or last != expected_last or not first <= last < size):
+            raise ValueError(f"Unexpected Content-Range for {rng}: {content_range}")
+        length = last - first + 1
+        if int(resp.headers.get("Content-Length", length)) != length:
+            raise ValueError(f"Incorrect Content-Length for {rng}")
+        data = resp.read(length + 1)
+        if len(data) != length:
+            raise ValueError(f"Incorrect response length for {rng}")
+        return data
 
 
-def _zip_central_directory(url: str) -> dict[str, tuple[int, int, int]]:
+def _zip_central_directory(url: str) -> dict[str, tuple[int, int, int, int]]:
     """Read a remote zip's central directory via range requests.
 
     Returns a mapping of entry name -> (compression_method, compressed_size,
-    local_header_offset). Cached per URL.
+    local_header_offset, crc32). Cached per URL.
     """
     if url in _globalwui_zip_index:
         return _globalwui_zip_index[url]
@@ -94,15 +112,15 @@ def _zip_central_directory(url: str) -> dict[str, tuple[int, int, int]]:
     )
 
     cd = _http_range(url, cd_off, cd_off + cd_size - 1)
-    entries: dict[str, tuple[int, int, int]] = {}
+    entries: dict[str, tuple[int, int, int, int]] = {}
     p = 0
     while p + 46 <= len(cd) and cd[p:p + 4] == b"PK\x01\x02":
-        (_, _, _, _, method, _, _, _, csize, _,
+        (_, _, _, _, method, _, _, crc, csize, _,
          nlen, elen, clen, _, _, _, loff) = struct.unpack(
             "<IHHHHHHIIIHHHHHII", cd[p:p + 46]
         )
         name = cd[p + 46:p + 46 + nlen].decode("utf-8", "replace")
-        entries[name] = (method, csize, loff)
+        entries[name] = (method, csize, loff, crc)
         p += 46 + nlen + elen + clen
 
     _globalwui_zip_index[url] = entries
@@ -140,8 +158,10 @@ def _stream_globalwui_tile(tile_id: str, dest_path: str) -> bool:
     if entry_name not in entries:
         return False
 
-    method, csize, loff = entries[entry_name]
+    method, csize, loff, crc = entries[entry_name]
     raw = _stream_zip_entry(GLOBALWUI_ZIP_URL, method, csize, loff)
+    if zlib.crc32(raw) != crc:
+        raise ValueError(f"CRC32 mismatch for {entry_name}")
     parent = os.path.dirname(dest_path) or "."
     os.makedirs(parent, exist_ok=True)
     fd, tmp_path = tempfile.mkstemp(

@@ -10,8 +10,9 @@ _REPO_ENV_PATH = os.path.join(_PACKAGE_PARENT, ".env")
 # Capture the process umask once at import (os.umask is process-global and not
 # thread-safe) so atomic temp files created via tempfile.mkstemp (mode 0600)
 # are chmod'd back to standard user/group-readable permissions before replace.
-_DEFAULT_FILE_MODE = 0o666 & ~os.umask(0)
-os.umask(0o666 & ~_DEFAULT_FILE_MODE)
+_ORIG_UMASK = os.umask(0)
+os.umask(_ORIG_UMASK)
+_DEFAULT_FILE_MODE = 0o666 & ~_ORIG_UMASK
 
 
 def _apply_default_mode(path: str) -> None:
@@ -189,11 +190,7 @@ DEFAULT_FIRELIST_CACHE = os.path.join(CACHE_DIR, FIRELIST_CACHE_NAME)
 DEFAULT_FIRE_WINDOW_DAYS = 15
 
 # FIRMS data files (VIIRS)
-FIRMS_FILES = [
-    "fire_archive_SV-C2_708942.csv",  # VIIRS archive 2025
-    "fire_nrt_SV-C2_708942.csv",       # VIIRS near-real-time 2025
-    "fire_archive_SV-C2_713904.csv" ,  # VIIRS archive 2024
-]
+FIRMS_FILE_PATTERNS = ("fire_archive_SV-C2_*.csv", "fire_nrt_SV-C2_*.csv")
 
 # Columns to load from FIRMS CSV (reduces memory and speeds up loading)
 FIRMS_USECOLS = ['latitude', 'longitude', 'acq_date', 'acq_time', 'satellite', 'frp', 'confidence', 'daynight']
@@ -229,6 +226,6 @@ __all__ = [
     'FEDS_MTBS_FIRELIST_NAME', 'FEDS_MTBS_FIRELIST_URL', 'LAZY_FETCH_DEFAULT',
     'EXAMPLES_ZENODO_DOI', 'EXAMPLES_ZENODO_RECORD', 'EXAMPLES_ZENODO_URL',
     'EXAMPLES_ZIP_NAME',
-    'FIRMS_FILES', 'FIRMS_USECOLS', 'FIRMS_API_BASE',
+    'FIRMS_FILE_PATTERNS', 'FIRMS_USECOLS', 'FIRMS_API_BASE',
     'FIRMS_API_SOURCES', 'FIRMS_API_MAX_DAYS',
 ]

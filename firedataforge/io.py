@@ -45,7 +45,7 @@ from typing import Any
 import numpy as np
 
 from firedataforge.constants import _apply_default_mode
-from firedataforge.schemas import SCHEMA_VERSION, DataLayer, GeoReference, ProcessingTask
+from firedataforge.schemas import DataLayer, GeoReference, ProcessingTask
 
 log = logging.getLogger(__name__)
 
@@ -205,25 +205,35 @@ def resolve_path(filepath: str) -> str:
     return filepath  # let the loader raise a normal FileNotFoundError
 
 
-def layer_files(event_dir: str, include_non_raster: bool = False) -> list[str]:
+def layer_files(event_dir: str, include_non_raster: bool = False, *,
+                include_twins: bool = False) -> list[str]:
     """List an event directory's layer files, current format preferred.
 
     Args:
         event_dir: Path to one ``output_dir/<event_id>/`` directory.
         include_non_raster: Keep ``task_info`` / ``coordinates``, which describe
             the event rather than holding a raster of their own.
+        include_twins: Return both formats for inventory and cleanup.
 
     Returns:
         Paths sorted by layer name. When both a ``.npz`` and a legacy ``.npy``
-        exist for the same layer, only the ``.npz`` is returned.
+        exist for the same layer, only the ``.npz`` is returned by default.
     """
     found: dict[str, str] = {}
-    for ext in (LEGACY_EXT, DATA_EXT):  # .npz second, so it wins
-        for path in sorted(glob.glob(os.path.join(event_dir, f"*{ext}"))):
-            name = os.path.splitext(os.path.basename(path))[0]
+    try:
+        entries = os.scandir(event_dir)
+    except FileNotFoundError:
+        return []
+    with entries:
+        for entry in entries:
+            name, ext = os.path.splitext(entry.name)
+            if ext not in (DATA_EXT, LEGACY_EXT) or not entry.is_file(follow_symlinks=False):
+                continue
             if not include_non_raster and name in NON_RASTER_LAYERS:
                 continue
-            found[name] = path
+            key = entry.name if include_twins else name
+            if key not in found or ext == DATA_EXT:
+                found[key] = entry.path
     return [found[name] for name in sorted(found)]
 
 
@@ -310,11 +320,9 @@ def convert_legacy_dir(root: str, remove_originals: bool = False) -> int:
         target = os.path.splitext(path)[0] + DATA_EXT
         if os.path.exists(target):
             continue
-        # Re-stamp the envelope version: the fields are unchanged from 1.1, but
-        # the file now uses the 2.0 container, and a consumer reads `version` to
-        # know which to expect.
-        _write_layer(target, replace(_load_legacy_npy(path),
-                                     version=SCHEMA_VERSION))
+        # Conversion changes only the container. Legacy data has not been
+        # reprocessed with the UTC and source conventions of schema 3.0.
+        _write_layer(target, replace(_load_legacy_npy(path), version="2.0"))
         if remove_originals:
             os.remove(path)
         converted += 1

@@ -155,19 +155,32 @@ def _descriptor_clashes(prev: dict[str, Any], current: dict[str, Any]) -> dict[s
     return clashes
 
 
-def _remove_layer_with_twins(path: str) -> list[str]:
-    """Remove a layer file and any sibling ``.npz``/``.npy`` twin, returning basenames."""
-    stem, _ = os.path.splitext(path)
-    removed: list[str] = []
-    for ext in (DATA_EXT, LEGACY_EXT):
-        candidate = stem + ext
-        if os.path.exists(candidate):
-            try:
-                os.remove(candidate)
-                removed.append(os.path.basename(candidate))
-            except OSError:
-                pass
-    return removed
+def _managed_layers(event_dir: str, prev_layers: dict) -> dict[str, str]:
+    """Map existing managed paths (including legacy twins) to builder keys."""
+    owners = {name + ext: LAYER_ALIASES.get(name, name)
+              for name in AVAILABLE_LAYERS for ext in (DATA_EXT, LEGACY_EXT)}
+    builders = set(owners.values())
+    for key, entry in prev_layers.items():
+        # Older partial runs also inventoried arbitrary user files under
+        # their own stems. Only trust records from known builders.
+        if key not in builders:
+            continue
+        for field in ("files", "stale_files"):
+            for filename in entry.get(field, []):
+                owners.setdefault(filename, key)
+    managed = {}
+    for path in layer_files(event_dir, include_twins=True):
+        filename = os.path.basename(path)
+        if filename in owners:
+            managed[path] = owners[filename]
+    return managed
+
+
+def _remove_event_file(event_dir: str, path: str) -> None:
+    """Only unlink direct children. Propagate failures before changing grids."""
+    if os.path.dirname(os.path.abspath(path)) != os.path.abspath(event_dir):
+        raise ValueError(f"Refusing to remove file outside event directory: {path}")
+    os.remove(path)
 
 
 def process_single_fire(
@@ -262,7 +275,8 @@ def process_single_fire(
     except (OSError, ValueError):
         prev_summary = {}
 
-    existing_layers = layer_files(event_dir) if os.path.isdir(event_dir) else []
+    prev_layers = prev_summary.get("layers", {})
+    existing_layers = _managed_layers(event_dir, prev_layers)
 
     if only is not None:
         # A partial run adds layers to an existing directory, so its grid AND
@@ -302,18 +316,24 @@ def process_single_fire(
         grid_changed = bool(
             (disk_desc is not None and _descriptor_clashes(disk_desc, current_desc))
             or (existing_layers and disk_ti_exists and disk_desc is None)
+            or _descriptor_clashes(prev_summary, current_desc)
         )
         if grid_changed and existing_layers:
-            wiped: list[str] = []
-            for p in existing_layers:
-                wiped.extend(_remove_layer_with_twins(p))
-            gap_path = os.path.join(event_dir, "data_gaps.json")
-            if os.path.exists(gap_path):
-                os.remove(gap_path)
-            if wiped:
-                summary["notes"].append(
-                    f"cleared {len(wiped)} stale layer file(s) from prior grid/window"
-                )
+            try:
+                for path in existing_layers:
+                    _remove_event_file(event_dir, path)
+                gap_path = os.path.join(event_dir, "data_gaps.json")
+                if os.path.exists(gap_path):
+                    _remove_event_file(event_dir, gap_path)
+            except (OSError, ValueError) as exc:
+                msg = f"Cannot clear previous grid/window: {exc}"
+                log.error(f"[{event_id}] {msg}")
+                summary.update(status="error", error=msg)
+                return summary
+            summary["notes"].append(
+                f"cleared {len(existing_layers)} stale layer file(s) from prior grid/window"
+            )
+            existing_layers.clear()
     if task_info.t_end_estimated:
         summary["notes"].append(
             f"t_end is an estimate (t_start + {DEFAULT_FIRE_WINDOW_DAYS} days): no "
@@ -472,10 +492,18 @@ def process_single_fire(
                 built[key] = layers
                 if status == "ok":
                     save_and_record(key, layers)
-                    if key == "landfire" and layers and not layers[0].note.get("pre_fire", True):
-                        summary["notes"].append(
-                            f"canopy fuels are {layers[0].note['landfire_version']}, which is "
-                            "not older than the fire: they may already show the burn.")
+                    if key == "landfire":
+                        for layer in layers:
+                            note = layer.note
+                            if not note.get("base_pre_fire", note.get("pre_fire", True)):
+                                summary["notes"].append(
+                                    f"{layer.name}: {note['landfire_version']} is not older "
+                                    "than the fire and may already show the burn.")
+                            if note.get("filled_from") and not note["pre_fire"]:
+                                summary["notes"].append(
+                                    f"{layer.name}: {note['filled_fraction']:.3%} filled from "
+                                    f"{note['filled_from']}, which is not older than the fire "
+                                    "and may already show the burn.")
                     if key == "hrrr" and layers:
                         note = layers[0].note
                         gap_path = os.path.join(args.output_dir, event_id,
@@ -484,7 +512,7 @@ def process_single_fire(
                             write_data_gap_log(task_info, note["data_gaps"],
                                                args.output_dir)
                         elif os.path.exists(gap_path):
-                            os.remove(gap_path)  # a clean rerun supersedes old gaps
+                            _remove_event_file(event_dir, gap_path)  # a clean rerun supersedes old gaps
                 else:
                     record(key, status, reason=reason)
 
@@ -515,56 +543,41 @@ def process_single_fire(
                 record("fireline_max_frp", "failed", reason=repr(exc))
 
     # --- Finalize ---
+    def counts() -> dict[str, int]:
+        return {s: sum(v["status"] == s for v in summary["layers"].values())
+                for s in ("ok", "skipped", "failed")}
+
+    summary["run_counts"] = counts()
     if only is not None:
-        # A partial (``--only``) run refreshes just its own layers; keep the
-        # previous summary's entries for everything else so the file still
-        # describes the whole event directory.
-        prev_layers = prev_summary.get("layers", {}) if isinstance(prev_summary, dict) else {}
+        # Carry forward unrequested groups. Only save_and_record can declare
+        # a file current for a requested group, even on partial success.
         summary["layers"] = {**prev_layers, **summary["layers"]}
-        # Layers that exist on disk but are in neither summary (e.g. an older
-        # partial run overwrote the file) are listed from their .npz so the
-        # summary still inventories the whole directory. Never mutate ``files``
-        # on a failed/skipped entry (record leftover files as ``stale_files``).
-        listed = {
-            f
-            for v in summary["layers"].values()
-            for f in (v.get("files", []) + v.get("stale_files", []))
-        }
-        for path in layer_files(event_dir):
+        for path, key in existing_layers.items():
             fname = os.path.basename(path)
-            stem = os.path.splitext(fname)[0]
-            if fname in listed:
-                continue
-            key = LAYER_ALIASES.get(stem, stem)
             entry = summary["layers"].setdefault(key, {"status": "ok"})
-            if entry.get("status") == "ok":
-                files_list = entry.setdefault("files", [])
-                if fname not in files_list:
-                    files_list.append(fname)
+            if fname in entry.get("files", []) or fname in entry.get("stale_files", []):
+                continue
+            if selected(key) or entry.get("status") != "ok":
+                entry.setdefault("stale_files", []).append(fname)
+            else:
+                entry.setdefault("files", []).append(fname)
                 try:
                     layer = load_numpy(path)
                     if layer.timestamps is not None:
                         entry["n_frames"] = len(layer.data)
                 except Exception:  # unreadable file: still list it, without a count
                     pass
-            else:
-                stale_list = entry.setdefault("stale_files", [])
-                if fname not in stale_list:
-                    stale_list.append(fname)
     else:
-        # Full rerun: remove any leftover layer files not produced cleanly by
-        # this run so downstream scanners never mix stale layers with new ones.
         ok_files = {
-            f
-            for v in summary["layers"].values()
-            if v.get("status") == "ok"
+            f for v in summary["layers"].values() if v.get("status") == "ok"
             for f in v.get("files", [])
         }
-        removed_stale: list[str] = []
-        for path in layer_files(event_dir):
+        removed_stale = []
+        for path in existing_layers:
             fname = os.path.basename(path)
             if fname not in ok_files:
-                removed_stale.extend(_remove_layer_with_twins(path))
+                _remove_event_file(event_dir, path)
+                removed_stale.append(fname)
         if removed_stale:
             summary["notes"].append(
                 f"removed stale layer file(s) not produced in this run: "
@@ -573,11 +586,9 @@ def process_single_fire(
         gap_path = os.path.join(event_dir, "data_gaps.json")
         if (summary["layers"].get("hrrr", {}).get("status") != "ok"
                 and os.path.exists(gap_path)):
-            os.remove(gap_path)
+            _remove_event_file(event_dir, gap_path)
 
-    def by_status(status: str) -> list[str]:
-        return [k for k, v in summary["layers"].items() if v["status"] == status]
-    summary["counts"] = {s: len(by_status(s)) for s in ("ok", "skipped", "failed")}
+    summary["counts"] = counts()
     if summary["counts"]["failed"]:
         summary["status"] = "partial"
     path = _write_task_summary(args.output_dir, event_id, summary)
@@ -674,6 +685,7 @@ def process_batch(
             eid: {
                 "status": r.get("status"),
                 "counts": r.get("counts"),
+                "run_counts": r.get("run_counts"),
                 "layers": {k: v.get("status")
                            for k, v in (r.get("layers") or {}).items()},
             }
@@ -692,8 +704,8 @@ def process_batch(
 
 
 # User-facing layer names accepted by ``--only`` (output file stems). Builder
-# keys that emit multiple layers are expanded to those names; ``landfire``,
-# ``hrrr`` and ``recent_burn`` also remain valid via LAYER_ALIASES.
+# keys that emit multiple layers are expanded to those names; ``landfire`` and
+# ``hrrr`` also remain valid via LAYER_ALIASES.
 AVAILABLE_LAYERS = [
     "burn_perimeter", "fireline", "fireline_max_frp", "frp_daytime", "frp_nighttime",
     "elevation", "terrain_rgb", "canopy_bulk_density", "canopy_cover", "recent_burn",

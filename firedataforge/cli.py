@@ -174,7 +174,7 @@ def main() -> None:
     def _is_failed_run(r: dict) -> bool:
         if r.get("status") == "error":
             return True
-        counts = r.get("counts") or {}
+        counts = r.get("run_counts") or r.get("counts") or {}
         return bool(counts.get("failed", 0) > 0 and counts.get("ok", 0) == 0)
 
     # Earth Engine is initialized lazily and per-event (fail-soft); no global init

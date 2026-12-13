@@ -132,8 +132,8 @@ def download_landfire(task_info: ProcessingTask) -> list[DataLayer]:
 
     Returns:
         List of DataLayer (int16) for canopy bulk density and canopy cover.
-        ``note`` records ``landfire_version``, ``pre_fire`` (whether that version
-        predates the fire), ``coverage`` (mapped fraction of the grid) and, when
+        ``note`` records ``landfire_version``, ``pre_fire`` (whether all sources
+        predate the fire), ``coverage`` (mapped fraction of the grid) and, when
         cells were filled, ``filled_from`` and ``filled_fraction``.
 
     Raises:
@@ -161,7 +161,9 @@ def download_landfire(task_info: ProcessingTask) -> list[DataLayer]:
             if filled.any():
                 grid[filled] = fill[filled]
                 note["filled_from"] = f"LF{LANDFIRE_FILL_VERSION}"
-                note["filled_fraction"] = round(float(filled.mean()), 4)
+                note["filled_fraction"] = float(filled.mean())
+                note["base_pre_fire"] = pre_fire
+                note["pre_fire"] = pre_fire and LANDFIRE_FILL_VERSION < task_info.ignition.year
         mapped = np.isfinite(grid)
         if not mapped.any():
             raise LayerUnavailable(

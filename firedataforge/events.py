@@ -5,6 +5,8 @@ import csv
 import logging
 import math
 import os
+import tempfile
+import threading
 from datetime import datetime, timedelta
 from typing import Any, Optional
 
@@ -17,7 +19,7 @@ from tqdm import tqdm
 from firedataforge.config import find_feds_firelists, metadata_priority
 from firedataforge.constants import (
     CACHE_DIR, DEFAULT_FIRE_WINDOW_DAYS,
-    DEFAULT_FIRELIST_CACHE, FEDS_DIR,
+    DEFAULT_FIRELIST_CACHE, FEDS_DIR, _apply_default_mode,
 )
 from firedataforge.sources.feds import (
     feds_label_to_utc, find_event_gpkg, get_fire_progression_dates,
@@ -325,6 +327,13 @@ def _firelist_row(record: dict) -> dict:
     }
 
 
+_firelist_locks: dict[str, threading.Lock] = {}
+
+
+def _firelist_lock(path: str) -> threading.Lock:
+    return _firelist_locks.setdefault(os.path.abspath(path), threading.Lock())
+
+
 def _append_to_firelist_cache(
     event_id: str, record: dict, path: str = DEFAULT_FIRELIST_CACHE
 ) -> None:
@@ -335,16 +344,17 @@ def _append_to_firelist_cache(
     """
     if record.get("bounds") is None:
         return
-    if event_id in _read_firelist_csv(path):
-        return
-    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-    write_header = not os.path.exists(path)
-    with open(path, "a", newline="") as fh:
-        writer = csv.DictWriter(fh, fieldnames=FIRELIST_FIELDS)
-        if write_header:
-            writer.writeheader()
-        writer.writerow(_firelist_row(record))
-    _firelist_memo.pop(path, None)  # invalidate memo
+    with _firelist_lock(path):
+        if event_id in _read_firelist_csv(path):
+            return
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        write_header = not os.path.exists(path)
+        with open(path, "a", newline="") as fh:
+            writer = csv.DictWriter(fh, fieldnames=FIRELIST_FIELDS)
+            if write_header:
+                writer.writeheader()
+            writer.writerow(_firelist_row(record))
+        _firelist_memo.pop(path, None)  # invalidate memo
 
 
 def build_firelist(
@@ -358,7 +368,24 @@ def build_firelist(
     network round-trip. End dates (``Ted``) are filled from local FEDS
     GeoPackages where present, otherwise left blank.
     """
-    os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
+    parent = os.path.dirname(out_path) or "."
+    os.makedirs(parent, exist_ok=True)
+    with _firelist_lock(out_path):
+        fd, tmp = tempfile.mkstemp(dir=parent, prefix=f".{os.path.basename(out_path)}.", suffix=".part")
+        try:
+            with os.fdopen(fd, "w", newline="") as fh:
+                count = _write_firelist(fh, year_min)
+            _apply_default_mode(tmp)
+            os.replace(tmp, out_path)
+            _firelist_memo.pop(out_path, None)
+        finally:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+    log.info(f"Wrote {count} events to {out_path}")
+    return out_path
+
+
+def _write_firelist(fh, year_min: Optional[int]) -> int:
     seen: set[str] = set()
     count = 0
     # The per-event "Fire progression dates" INFO log (from the FEDS module) is
@@ -378,9 +405,9 @@ def build_firelist(
     # fire across ~30k events walks the tree tens of thousands of times (minutes
     # of pure directory stat'ing). Index every local GeoPackage once up front and
     # resolve each event with an O(1) lookup instead.
-    gpkg_index = index_event_gpkgs()
     try:
-        with open(out_path, "w", newline="") as fh, tqdm(
+        gpkg_index = index_event_gpkgs()
+        with tqdm(
             desc="MTBS fire list", unit=" fires", disable=None, leave=False
         ) as bar:
             writer = csv.DictWriter(fh, fieldnames=FIRELIST_FIELDS)
@@ -417,9 +444,7 @@ def build_firelist(
     finally:
         feds_log.setLevel(prev_level)
         set_lazy_enabled(prev_lazy)
-    log.info(f"Wrote {count} events to {out_path}")
-    _firelist_memo.pop(out_path, None)
-    return out_path
+    return count
 
 
 def get_fire_info(

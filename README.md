@@ -33,15 +33,30 @@ If you use FireDataForge, please cite it — see [Citation](#citation).
 
 ## Installation
 
-Requires Python 3.12+ (tested on 3.14) and [uv](https://github.com/astral-sh/uv).
-FireDataForge is run from source (it has no installed console script), so get the
-code and create the environment with:
+Requires Python 3.12+ (tested on 3.14).
+
+**From PyPI** — installs the Python API and the `firedataforge` command:
+
+```bash
+pip install firedataforge
+firedataforge <event_id>
+```
+
+**From a source checkout** — also includes `plot.py`, `to_geotiff.py`, the
+examples, the benchmark and the validation suite. With
+[uv](https://github.com/astral-sh/uv):
 
 ```bash
 git clone https://github.com/xiazeyu/FireDataForge.git
 cd FireDataForge
 uv sync
 ```
+
+`firedataforge …` and `python main.py …` are the same command line with the same
+options. This README writes `python main.py`, which needs a checkout; with a PyPI
+install, use `firedataforge` instead. By default `datasets/`, `cache/` and `output/`
+are created in the directory you run from. Settings are saved to `.env` at the root
+of a checkout, or in the current directory for a PyPI install.
 
 `uv sync` creates a local `.venv` with every dependency. The `python main.py …`
 and `python plot.py …` commands throughout this README assume that environment
@@ -58,7 +73,8 @@ to run it in the project environment without activating.
 
 ### First-run setup wizard
 
-The **first time you run** FireDataForge (or anytime via `python main.py --setup`),
+The **first time you run** FireDataForge (or anytime via `python main.py --setup`,
+or `firedataforge --setup` with a PyPI install),
 a short interactive wizard configures the optional credentials and saves them to
 a local `.env` file. Everything is optional — skip any step and the
 wizard tells you exactly which output features become unavailable.
@@ -186,7 +202,8 @@ needed); see [Looking up an MTBS Event ID](#looking-up-an-mtbs-event-id) and
 ### Single Event
 
 ```bash
-python main.py <event_id> [options]
+python main.py <event_id> [options]      # source checkout
+firedataforge <event_id> [options]       # installed package, same options
 ```
 
 ### Batch Processing
@@ -309,6 +326,11 @@ The batch summary is saved to `output/batch_summary.json`.
 
 </details>
 
+**Exit status.** The command exits non-zero when the event ends with
+`"status": "error"`, or when at least one layer failed and none succeeded. With `--only`, just the requested
+layers count, so valid layers from an earlier run do not hide a failed rerun. A batch
+exits non-zero only when every event failed this way.
+
 ## Output
 
 Data is saved as compressed `.npz` files in `output/<event_id>/`, one per layer:
@@ -339,8 +361,11 @@ output/CA3432611848120191010/
 ```
 
 Only the layers that were successfully produced are written; any that were skipped
-or failed are omitted from the directory but **always recorded** in
-`task_summary.json` with the reason.
+or failed are **always recorded** in `task_summary.json` with the reason. A full run
+also removes layer files it did not reproduce. A partial (`--only`) rerun keeps them:
+if a requested layer fails or is only partly refreshed, its earlier files stay on disk
+and are listed under that entry's `stale_files`. **Skip those files when reading the
+directory**; they do not come from the latest run.
 
 ```python
 import json, numpy as np
@@ -349,6 +374,25 @@ f = np.load('output/CA3432611848120191010/frp_daytime.npz')
 cube = f['data']                    # (T, H, W) float32 — frames stacked
 meta = json.loads(str(f['meta']))   # source, unit, timestamps, note, ...
 ```
+
+> **Changed in 0.3.** `SCHEMA_VERSION` is now `"3.0"`. The file layout is the same
+> as 2.0, and `load_numpy` still reads 2.0 `.npz` and 0.1 `.npy` files, but values
+> and timestamps differ, so regenerate older outputs rather than mixing them with
+> new ones.
+>
+> - **Time:** every timestamp is [UTC](#nodata-missing-data--temporal-alignment).
+> - **Pre-fire inputs:** canopy fuels come from the newest
+>   [LANDFIRE version](#landfire-version) older than the fire, read from the USGS
+>   image service without Earth Engine; cells filled from another version, possibly a
+>   post-fire one, are recorded in `note`. `sentinel2_rgb` uses only scenes from before
+>   ignition.
+> - **FRP:** averaged over satellites instead of added, and
+>   [normalized inside the perimeter](#mass-preserving-gaussian-splat-viirs-frp).
+>   `fireline_max_frp` uses the day or night overpass of its own frame.
+> - **Alaska:** fires there default to `EPSG:3338` and use HRRR-Alaska weather.
+> - **Reruns and CLI:** partial reruns record leftover files as `stale_files`, and
+>   the command exits non-zero when every layer requested with `--only` fails. The
+>   installed `firedataforge` command is now documented.
 
 > **Changed in 0.2.** FireDataForge 0.1 wrote one pickled `.npy` per layer, which
 > required `allow_pickle=True` to read. 0.2 writes `.npz` (`SCHEMA_VERSION` 2.0);
@@ -408,9 +452,21 @@ layer, so a partial run is self-documenting:
     "burn_perimeter": {"status": "skipped", "reason": "event not in FEDS archive"},
     "wui":            {"status": "failed",  "reason": "..."}
   },
+  "run_counts": {"ok": 2, "skipped": 1, "failed": 1},
   "counts": {"ok": 2, "skipped": 1, "failed": 1}
 }
 ```
+
+`counts` covers every layer in the directory and `run_counts` only those handled by
+the latest run; they differ after a `--only` rerun. Such a rerun can also leave files
+it did not refresh, listed as `stale_files`:
+
+```json
+"hrrr": {"status": "failed", "reason": "...", "stale_files": ["r2.npz", "u10.npz", "v10.npz"]}
+```
+
+An entry with `status: "ok"` can have `stale_files` too, when only some of its files
+were rewritten. The files to read are those listed under `files` of the `ok` entries.
 
 `status` is `"ok"` when all layers succeed, `"partial"` when any failed, or
 `"error"` if the event itself could not be resolved. Batch runs additionally write
@@ -457,11 +513,11 @@ DataArrays or re-projecting them when preparing publication figures.
 > polar stereographic grid.
 
 ```python
-from main import load_numpy
+from firedataforge import load_numpy
 
 coords = load_numpy('output/CA3432611848120191010/coordinates.npz')
 x, y = coords.data                  # 1-D arrays, shape (width,) and (height,)
-geo = coords.georeference           # typed GeoReference (see schemas.py)
+geo = coords.georeference           # typed GeoReference (firedataforge/schemas.py)
 crs = geo.crs                       # e.g. 'EPSG:5070'
 crs_wkt = geo.crs_wkt               # full WKT2 (works without an EPSG db)
 crs_proj4 = geo.crs_proj4           # legacy PROJ string
@@ -485,7 +541,7 @@ saved rasters.
 <summary><strong>Array shapes &amp; dtypes</strong> — what each <code>.npz</code> holds</summary>
 
 Every `.npz` (except `task_info.npz`) loads via `load_numpy` into a `DataLayer`
-whose `.data` is **always a list of frames** (`schemas.py`) — on disk those
+whose `.data` is **always a list of frames** (`firedataforge/schemas.py`) — on disk those
 frames are the `(T, ...)` stack under the file's `data` key. The frame rank and
 the number of frames follow the layer's type:
 
@@ -558,7 +614,7 @@ python plot.py --batch CA123,CA456,CA789
 ### Loading Data
 
 ```python
-from main import load_numpy
+from firedataforge import load_numpy
 
 # Load a data file
 data = load_numpy('output/CA3432611848120191010/elevation.npz')
@@ -567,14 +623,15 @@ print(data.data[0].shape)  # (height, width)
 print(data.unit)        # 'm'
 ```
 
-### Data contract (`schemas.py`)
+### Data contract (`firedataforge/schemas.py`)
 
-The output format is a small, stable API defined in [`schemas.py`](schemas.py) —
-the typed dataclasses every layer deserializes into. `load_numpy` returns a
+The output format is a small, stable API defined in
+[`firedataforge/schemas.py`](firedataforge/schemas.py) — the typed dataclasses every
+layer deserializes into. `load_numpy` returns a
 `DataLayer`, the universal envelope wrapping a layer's frames, timestamps, unit,
 categories, and (for the grid) a `GeoReference`; `FireEvent`, `ProcessingTask`,
 and `ProcessingArgs` describe the event and run configuration, and
-`SCHEMA_VERSION` tags the envelope version.
+`SCHEMA_VERSION` (currently `"3.0"`) is stored in each file's metadata as `version`.
 
 `schemas.py` is **standard-library only** (no `rasterio` / `earthengine` / other
 geo dependencies), so a third-party application can import — or simply vendor —
@@ -619,17 +676,17 @@ entry point that re-exports the public API.
 
 ```
 main.py                  CLI entry point + backward-compatible import surface
-schemas.py               public data contract — stdlib-only output dataclasses
 plot.py                  visualization of saved layers
 to_geotiff.py            convert saved layers to GeoTIFF for QGIS/ArcGIS
 firedataforge/
+├── schemas.py           public data contract — stdlib-only output dataclasses
 ├── constants.py         paths + source-API constants
 ├── config.py            credentials, first-run wizard, dataset discovery
 ├── events.py            fire-list resolution + ProcessingTask (grid + time window)
 ├── io.py                .npz + coordinate persistence
 ├── geotiff.py           .npz -> GeoTIFF conversion (see to_geotiff.py)
 ├── pipeline.py          fail-soft per-event / batch orchestration + task summaries
-├── cli.py               argument parsing
+├── cli.py               argument parsing; the installed `firedataforge` command
 ├── examples.py          --fetch-examples: download the example bundle from Zenodo
 ├── remote_archive.py    on-the-fly range-fetch of FEDS fires/firepix from Zenodo
 ├── progress.py          download + zip-extraction progress helpers
@@ -725,9 +782,11 @@ never silently mistaken for a complete one.
 
 **Layer level — fail-soft.** If a source is unauthenticated, unreachable, or under
 maintenance, only the layers that depend on it are dropped; every other layer is
-still produced. A dropped layer is **omitted from the event directory** and recorded
-in `task_summary.json` with `status: "skipped"`/`"failed"` and a human-readable
-`reason` (see the [Output](#output) section's task-summary schema).
+still produced. A dropped layer is recorded in `task_summary.json` with
+`status: "skipped"`/`"failed"` and a human-readable `reason`, and a full run leaves no
+file for it. After a partial (`--only`) rerun an earlier file may remain on disk; it is
+listed under `stale_files` and should be excluded (see the [Output](#output) section's
+task-summary schema).
 
 **Pixel level — per-layer nodata sentinels.** There is **no universal nodata
 value**; the sentinel follows the data *type*, so check this table (and each layer's
@@ -736,7 +795,8 @@ value**; the sentinel follows the data *type*, so check this table (and each lay
 | Layer(s) | dtype | "No data / absent" value |
 |----------|-------|--------------------------|
 | `elevation`, `canopy_bulk_density`, `canopy_cover` (int16), `lai`, `building_height` (float) | int16 / float | `0` — unmapped cells (out-of-coverage, water) are filled with `0`; these layers carry **no NaN**, so where the distinction matters treat `0` as "no data" rather than a measured zero (the LANDFIRE layers record their mapped fraction as `coverage` in `note`) |
-| `landcover`, `wui` | int | `0` — outside the source's coverage; defined classes are ≥ 10 (WorldCover) / 1–8 (WUI) |
+| `landcover` | int | `0` — outside the source's coverage; defined classes are ≥ 10 |
+| `wui` | int | `0` = water or no data in the source; `255` = missing tile (no WUI tile covers the pixel; tile IDs are in `note['missing_tiles']`). Defined classes are 1–8 |
 | `recent_burn` | float | `NaN` = pixel never burned in the lookback window (stated explicitly in the layer `unit`) |
 | `frp_daytime`, `frp_nighttime`, `fireline_max_frp` | float | `0` = no active-fire detection at/near the pixel (FRP is a conserved *share* of MW, so `0` means "no fire", not "missing") |
 | `burn_perimeter`, `fireline` | bool | `False` (`0`) = outside the perimeter / not on the fireline at that timestep; `True` (`1`) = inside |
@@ -746,7 +806,7 @@ value**; the sentinel follows the data *type*, so check this table (and each lay
 **Timestep level — the per-source datetime cursor.** Time-varying layers
 (`burn_perimeter`, `fireline`, `fireline_max_frp`, `frp_*`, and the HRRR fields)
 store **only the frames actually observed**, held in `DataLayer.data` paired
-one-to-one with `DataLayer.timestamps` (`schemas.py`). Sources observe at different,
+one-to-one with `DataLayer.timestamps` (`firedataforge/schemas.py`). Sources observe at different,
 irregular cadences — FEDS perimeters/firelines every 12 h, VIIRS at ~2 overpasses/day,
 HRRR hourly — and **each keeps its own timestamp vector**, so cadences are never
 resampled onto a shared clock. A consumer reads each layer through a *datetime
@@ -801,7 +861,7 @@ Beyond gaps, every `.npz` envelope is self-describing: it carries `source`
 (provenance/attribution), `unit`, `native_resolution` (the source's resolution in
 **meters**), `timestamps`, and — for categorical layers — a `categories` map,
 while the grid CRS/transform lives in `coordinates.npz`. See
-[Data contract (`schemas.py`)](#data-contract-schemaspy).
+[Data contract](#data-contract-firedataforgeschemaspy).
 
 ## Available Fire Events
 
@@ -1057,8 +1117,9 @@ credentials):
 LF2020 and LF2022 would be closer to 2021–2023 fires, but USGS only offers them as
 ~2 GB whole-country archives. For those fires LF2016 misses disturbances since
 2017; `recent_burn` shows where earlier fires burned. LF2016 also stops at the
-Canadian and Mexican borders, so cells across them come from LF2023 and the share
-is recorded as `filled_fraction` in `note`.
+Canadian and Mexican borders, so cells across them come from LF2023. `note` then
+records `filled_from` and the share as `filled_fraction`, `pre_fire` is `false` unless
+LF2023 also predates the fire, and `base_pre_fire` keeps the table's value.
 
 `landcover` (2021), `lai` (2020) and `wui` (ca. 2020) exist only as single
 snapshots: for earlier fires they describe the landscape *after* the burn.
@@ -1127,6 +1188,8 @@ The Global Wildland-Urban Interface (WUI) dataset maps where buildings and wildl
 | 6 | Non-WUI: Grassland | Grassland without WUI |
 | 7 | Non-WUI: Urban | Urban areas without wildland interface |
 | 8 | Non-WUI: Other | Other land cover types |
+| 0 | Water / No Data | Water, or no data in the source |
+| 255 | No Data / Missing Tile | No WUI tile covers the pixel |
 
 ### Data Setup
 

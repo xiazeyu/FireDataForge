@@ -18,7 +18,9 @@ from typing import Any, Optional
 # 1.0 (FireDataForge 0.1): initial release.
 # 1.1 (FireDataForge 0.1): added ``aoi_wkt`` to ``FireEvent`` for FEDS perimeter geometry.
 # 2.0 (FireDataForge 0.2): layers are persisted as pickle-free ``.npz``.
-SCHEMA_VERSION = "2.0"
+# 3.0 (FireDataForge 0.3): UTC timestamps, pre-fire LANDFIRE/Sentinel-2,
+# satellite-averaged and perimeter-normalized FRP, and Alaska support.
+SCHEMA_VERSION = "3.0"
 
 
 @dataclass

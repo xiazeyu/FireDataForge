@@ -1,6 +1,7 @@
 """VIIRS Fire Radiative Power: FIRMS/firepix loaders and a mass-preserving
 Gaussian splat, confined to the fire perimeter when there is one."""
 
+import fnmatch
 import json
 import logging
 import os
@@ -22,7 +23,7 @@ from firedataforge.config import _firms_map_key
 from firedataforge.constants import (
     CACHE_DIR, DEFAULT_FIREPIX_DIR, DEFAULT_FIRMS_DIR,
     FIREPIX_CACHE_NAME, FIRMS_API_BASE, FIRMS_API_MAX_DAYS,
-    FIRMS_API_SOURCES, FIRMS_CACHE_NAME, FIRMS_FILES, FIRMS_USECOLS,
+    FIRMS_API_SOURCES, FIRMS_CACHE_NAME, FIRMS_FILE_PATTERNS, FIRMS_USECOLS,
     _apply_default_mode,
 )
 from firedataforge.errors import LayerUnavailable
@@ -40,7 +41,7 @@ _firepix_cache: dict = {}
 _cache_lock = threading.Lock()
 _firms_path_locks: dict[str, threading.Lock] = {}
 
-_FIRMS_META_SCHEMA = 2
+_FIRMS_META_SCHEMA = 3
 _FIRMS_RETRY_ATTEMPTS = 3
 _FIRMS_RETRY_BACKOFF_S = 1.0
 
@@ -115,6 +116,8 @@ def _firms_cache_covers(meta_path: str, requested: dict, eps: float = 1e-6) -> b
     try:
         with open(meta_path) as fh:
             cached = json.load(fh)
+        if not isinstance(cached, dict) or cached.get("schema") != _FIRMS_META_SCHEMA:
+            return False
         if cached.get("complete") is not True:
             return False
         if cached.get("sources") != requested.get("sources"):
@@ -139,7 +142,7 @@ def _firms_cache_covers(meta_path: str, requested: dict, eps: float = 1e-6) -> b
         )
         temporal = req_start >= cached_start and req_end <= cached_end
         return spatial and temporal
-    except (OSError, ValueError, KeyError):
+    except (OSError, ValueError, KeyError, TypeError):
         return False
 
 
@@ -242,7 +245,10 @@ def _fetch_firms_area(
                     f"FIRMS API returned non-CSV response for {source} {cur}: {snippet}"
                 )
 
-            df = pd.read_csv(StringIO(text))
+            try:
+                df = _read_firms_slice(StringIO(text))
+            except ValueError as exc:
+                raise RuntimeError(f"Malformed FIRMS response for {source} {cur}: {exc}") from exc
             if len(df):
                 frames.append(df)
         cur = cur + timedelta(days=span)
@@ -253,7 +259,10 @@ def _fetch_firms_area(
     return pd.concat(frames, ignore_index=True)
 
 
-def _satellites_per_overpass(df: pd.DataFrame, lon: float) -> pd.Series:
+def _satellites_per_overpass(
+    df: pd.DataFrame, lon: float, x: np.ndarray, y: np.ndarray,
+    task: ProcessingTask, mask: Optional[np.ndarray] = None,
+) -> pd.Series:
     """Number of satellites that detected the fire in each point's half-day.
 
     S-NPP and NOAA-20 fly the same orbit ~50 min apart, so both measure the same
@@ -262,8 +271,29 @@ def _satellites_per_overpass(df: pd.DataFrame, lon: float) -> pd.Series:
     satellite saw, the same quantity the S-NPP-only firepix archive gives, and a
     satellite that was down does not pull the mean towards zero.
     """
+    if df["Satellite"].nunique() <= 1:
+        return pd.Series(1, index=df.index)
+    # Match the 375 m splat's truncated kernel, including partially clipped
+    # footprints. Buffer-only detections must not dilute the in-grid power.
+    sigma = 375.0 / (2 * task.resolution)
+    radius = int(np.ceil(3 * sigma))
+    px = (np.asarray(x) - task.bounds[0]) / task.resolution
+    py = (task.bounds[3] - np.asarray(y)) / task.resolution
+    rows, cols = np.round(py), np.round(px)
+    h, w = task.shape
+    contributes = ((cols >= -radius) & (cols < w + radius)
+                   & (rows >= -radius) & (rows < h + radius))
+    if mask is not None:
+        reach_sq = max(sigma, np.sqrt(0.5)) ** 2
+        for i in np.flatnonzero(contributes):
+            r, c = int(rows[i]), int(cols[i])
+            top, left = max(0, r - radius), max(0, c - radius)
+            rr, cc = np.nonzero(mask[top:r + radius + 1, left:c + radius + 1])
+            dist_sq = (rr + top + 0.5 - py[i]) ** 2 + (cc + left + 0.5 - px[i]) ** 2
+            contributes[i] = np.any(dist_sq <= reach_sq)
     half_day = _overpass_groups(df["t"], lon, 12)
-    return df.groupby(half_day)["Satellite"].transform("nunique")
+    satellites = df["Satellite"].where(contributes)
+    return satellites.groupby(half_day).transform("nunique").clip(lower=1)
 
 
 def _firms_add_time(df: pd.DataFrame) -> pd.DataFrame:
@@ -273,13 +303,42 @@ def _firms_add_time(df: pd.DataFrame) -> pd.DataFrame:
     archive CSVs and the Area API response, which share the FIRMS_USECOLS schema.
     """
     df = df.copy()
-    df['acq_time_str'] = df['acq_time'].astype(str).str.zfill(4)
-    df['t'] = pd.to_datetime(
-        df['acq_date'].astype(str) + ' ' +
-        df['acq_time_str'].str[:2] + ':' +
-        df['acq_time_str'].str[2:]
+    hhmm = df["acq_time"].astype(str).str.zfill(4)
+    df["t"] = pd.to_datetime(
+        df["acq_date"].astype(str) + " " + hhmm.str[:2] + ":" + hhmm.str[2:],
+        format="%Y-%m-%d %H:%M",
     )
-    return df.drop(columns=['acq_time_str', 'acq_date', 'acq_time'])
+    return df.drop(columns=["acq_date", "acq_time"])
+
+
+def _read_firms_slice(source) -> pd.DataFrame:
+    """Validate each API chunk and cached slice, including header-only CSVs."""
+    df = pd.read_csv(source, dtype={"acq_time": str})
+    missing = set(FIRMS_USECOLS) - set(df.columns)
+    if missing:
+        raise ValueError(f"Missing FIRMS columns: {sorted(missing)}")
+    df = df[FIRMS_USECOLS].copy()
+    if df.empty:
+        return df
+    if df.isna().any().any() or not df["acq_time"].str.fullmatch(r"[0-9]{1,4}").all():
+        raise ValueError("Incomplete FIRMS row or invalid acquisition time")
+    for column in ("latitude", "longitude", "frp"):
+        df[column] = pd.to_numeric(df[column], errors="raise")
+        if not np.isfinite(df[column]).all():
+            raise ValueError(f"Nonfinite FIRMS {column}")
+    if _firms_add_time(df)["t"].isna().any():
+        raise ValueError("Invalid FIRMS timestamp")
+    return df
+
+
+def _firms_archives(firms_dir: str) -> list[str]:
+    """Discover local archive and near-real-time VIIRS CSVs in stable order."""
+    try:
+        with os.scandir(firms_dir) as entries:
+            return sorted({e.name for e in entries if e.is_file()
+                           and any(fnmatch.fnmatchcase(e.name, p) for p in FIRMS_FILE_PATTERNS)})
+    except FileNotFoundError:
+        return []
 
 
 def clear_frp_cache() -> None:
@@ -308,6 +367,8 @@ def _get_perimeter_masks_from_data(
             "(synthetic frames blend future perimeters). Pass the uninterpolated "
             "observed perimeter layer instead."
         )
+    if len(perimeter_data.data) == 0:
+        raise LayerUnavailable("No observed perimeter frames for FRP masking")
     masks = [mask.astype(bool) for mask in perimeter_data.data]
     timestamps = perimeter_data.timestamps or []
     return masks, timestamps
@@ -413,13 +474,14 @@ def _load_firms_data(
             "schema": _FIRMS_META_SCHEMA,
         }
         with _lock_for_path(cache_path):
+            raw = None
             if os.path.exists(cache_path) and _firms_cache_covers(meta_path, requested):
                 log.info(f"Using cached FIRMS slice: {cache_path}")
                 try:
-                    raw = pd.read_csv(cache_path)
-                except pd.errors.EmptyDataError:
-                    raw = pd.DataFrame(columns=FIRMS_USECOLS)
-            else:
+                    raw = _read_firms_slice(cache_path)
+                except (OSError, ValueError) as exc:
+                    log.warning(f"Invalid FIRMS cache {cache_path}, fetching again: {exc}")
+            if raw is None:
                 log.info(
                     f"Streaming FIRMS data from Area API for bbox "
                     f"({min_lon:.4f},{min_lat:.4f},{max_lon:.4f},{max_lat:.4f}) "
@@ -438,19 +500,11 @@ def _load_firms_data(
                 log.info(f"  Cached {len(raw):,} FIRMS points to {cache_path}")
 
         if len(raw):
-            missing = [c for c in FIRMS_USECOLS if c not in raw.columns]
-            if missing:
-                log.warning(f"FIRMS Area API response missing columns: {missing}")
-            else:
-                source_frames.append(_firms_add_time(raw[FIRMS_USECOLS]))
+            source_frames.append(_firms_add_time(raw))
     else:
         # Fallback path: filter the bundled full-archive CSVs.
-        for firms_file in FIRMS_FILES:
+        for firms_file in _firms_archives(firms_dir):
             filepath = os.path.join(firms_dir, firms_file)
-            if not os.path.exists(filepath):
-                log.warning(f"FIRMS file not found: {filepath}")
-                continue
-
             # Check cache first
             if filepath in _firms_cache:
                 log.info(f"Using cached {firms_file} ({len(_firms_cache[filepath]):,} points)")
@@ -471,7 +525,7 @@ def _load_firms_data(
                 "No FIRMS source available. Set the FIRMS_MAP_KEY environment "
                 "variable to stream from the NASA FIRMS Area API "
                 "(https://firms.modaps.eosdis.nasa.gov/api/map_key/), or place "
-                f"archive CSVs in {firms_dir}/ ({', '.join(FIRMS_FILES)})."
+                f"archive CSVs in {firms_dir}/ ({', '.join(FIRMS_FILE_PATTERNS)})."
             )
         log.warning("No FIRMS data found for the specified bounds and time range")
         return pd.DataFrame(columns=['Lat', 'Lon', 'FRP', 'Confidence', 'DNFlag', 't', 'Event_ID', 'Satellite'])
@@ -855,12 +909,14 @@ def _rasterize_fire_points(
             if group.empty:
                 continue
 
-        # Perimeter of the FEDS step holding the group's last detection (stamped
-        # within half a step of it), which already includes these detections. The
-        # latest perimeter before the first detection would cut every pixel the
-        # fire grew into during this overpass.
-        mask_time = group["t"].max().to_pydatetime() + FEDS_HALF_STEP
+        # FIRMS window-edge slack must never advance a day/night frame
+        # into the following FEDS step, even for the latest detection.
+        mask_time = (target_time if time_of_day in ("day", "night")
+                     else group["t"].max().to_pydatetime() + FEDS_HALF_STEP)
         mask = _get_perimeter_mask_for_time(mask_time, perimeter_masks, perimeter_timestamps)
+        if perimeter_masks and mask is None:
+            log.warning(f"No observed perimeter at or before {mask_time}, skipping FRP frame")
+            continue
 
         gx, gy, frp = group["x"].values, group["y"].values, group["FRP"].values
         if point_max:
@@ -869,7 +925,8 @@ def _rasterize_fire_points(
                 raster = raster * mask.astype(np.float32)
         else:
             if "Satellite" in group.columns:
-                frp = frp / _satellites_per_overpass(group, lon).values
+                counts = _satellites_per_overpass(group, lon, gx, gy, task_info, mask)
+                frp = frp / counts.values
             raster = _gaussian_splat_rasterize(
                 gx, gy, frp, bounds, shape, resolution, mask=mask)
 
@@ -963,7 +1020,7 @@ def process_frp(
             masking; ``None`` disables masking and forces the FIRMS source.
         time_interval_hours: Interval for grouping fire points (default 12 hours).
         time_of_day: ``'all'`` (default), ``'day'``, or ``'night'`` -- selected
-            via the VIIRS day/night flag (DNFlag), not a clock time.
+            by FEDS step hour (firepix) or local solar time (FIRMS).
         firms_dir: Directory containing the FIRMS streaming cache / archive CSVs.
         firepix_dir: Directory containing the FEDS25MTBS firepix CSVs.
         cache_dir: Cache root for on-the-fly FIRMS/firepix downloads (each under
@@ -1028,7 +1085,7 @@ def process_frp(
     elif _firms_map_key() is not None:
         frp_sources = list(FIRMS_API_SOURCES)
     else:
-        frp_sources = list(FIRMS_FILES)
+        frp_sources = _firms_archives(firms_dir)
     note: dict = {
         "event_id": task_info.event_id,
         "year": task_info.year,

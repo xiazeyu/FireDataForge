@@ -1,7 +1,7 @@
 datasets/
 cache/
 output/
-benchmark/cache_backup
+benchmark/_cache/
 benchmark/logs
 benchmark/out
 benchmark/benchmark_driver.log

@@ -51,6 +51,12 @@ benchmark outputs, in the FireDataForge reproducibility artifact on Zenodo
 ([doi:10.5281/zenodo.20743743](https://doi.org/10.5281/zenodo.20743743)).
 The per-event results:
 
+> **These results predate 0.3 and are not comparable with current output.** They were
+> produced with the legacy AOI and a 100 m buffer (e.g. Palisades at 572×716, now
+> 471×679) and the pre-0.3 FRP method, which added satellites together instead of
+> averaging them. Passing `--aoi-mode bbox --buffer 100` to the pipeline reproduces the
+> grids, but not the FRP values.
+
 | Event | MTBS Event ID | Grid (H×W) | Reproj. RMSE (m) | FRP cons. err. | Land cover OA | WUI OA | Elevation RMSE / MAE (m) | Registration (px) |
 |-------|---------------|-----------|------------------|----------------|---------------|--------|--------------------------|-------------------|
 | Palisades 2025 | `CA3406811855120250107` | 572×716 | 2.8×10⁻⁹ | 0.006% | 0.945 | 0.998 | 4.71 / 3.07 | 0.67 |
@@ -68,8 +74,11 @@ any physically meaningful displacement, confirming the CRS/axis-order handling i
 (the per-pixel maximum displacement stays ≤1.2×10⁻⁸ m across all events).
 FRP conservation holds to ≤0.03% against the expected in-grid mass. Note that
 `rel_error` (measured against the summed point FRP) is *expected* to be non-zero
-whenever a footprint is clipped by the grid edge, which is common: the AOI margin is
-routinely smaller than the 570 m splat kernel radius. `rel_error` alone therefore
+whenever a footprint is clipped by the grid edge. That was common with the 100 m
+buffer used above, far smaller than the splat kernel radius (570 m on a 30 m grid).
+The current 600 m default buffer is just wider than the kernel, so detections inside
+the perimeter are no longer clipped, but this check splats without the perimeter mask
+and detections outside it can still be. `rel_error` alone therefore
 cannot distinguish a correct edge loss from a broken operator — an implementation
 that renormalized by the in-grid weights would drive it to ~0 by piling the off-grid
 mass back onto the boundary pixels. `rel_error_vs_expected` is the assertion that

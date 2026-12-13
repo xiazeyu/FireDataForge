@@ -8,7 +8,7 @@ numbers:
       coordinates).
     * ``frp_conservation`` -- reloads the event's VIIRS active-fire points to verify
       the Gaussian splat conserves total radiative power; needs the FRP source (the
-      bundled firepix archive, or a configured NASA FIRMS key for 2024+ fires).
+      bundled firepix archive, or a configured NASA FIRMS key for 2025+ fires).
     * ``categorical_agreement`` and ``continuous_rmse`` -- compare the pipeline output
       against a native-resolution reference (native WorldCover tiles, native 3DEP DEM)
       re-fetched from Earth Engine and aggregated to the target grid by
@@ -287,8 +287,8 @@ def frp_conservation(event_dir: str) -> dict:
     operator, and compares the rasterized total against two references.
 
     ``rel_error`` is measured against the summed point FRP, so it is the fraction
-    lost at the grid edge -- non-zero whenever a footprint is clipped, which is the
-    common case (the AOI margin is routinely smaller than the 570 m kernel radius).
+    lost at the grid edge. Footprints near the boundary can still be clipped
+    with the default 600 m AOI buffer.
     On its own it cannot distinguish a correct edge loss from a broken operator: an
     implementation that renormalizes by the in-bounds weights alone drives it to
     ~0 by piling the off-grid mass back onto the boundary cells.
@@ -327,19 +327,18 @@ def frp_conservation(event_dir: str) -> dict:
     df = df[(df["t"] >= t_lo) & (df["t"] <= t_hi)]
     if df.empty:
         return {}
-    if "Satellite" in df.columns:
-        # FIRMS: the splat averages over satellites, so the reference must too.
-        df = df.assign(FRP=df["FRP"] / _satellites_per_overpass(df, df["Lon"].median()))
-    point_sum = float(df["FRP"].sum())
     # Empty mask lists -> unmasked, isolating the splat from perimeter masking.
-    rasters, _ = _rasterize_fire_points(
-        df.drop(columns="Satellite", errors="ignore"), task, [], [])
+    rasters, _ = _rasterize_fire_points(df, task, [], [])
+    transformer = Transformer.from_crs("EPSG:4326", task.crs, always_xy=True)
+    x, y = transformer.transform(df["Lon"].values, df["Lat"].values)
+    if "Satellite" in df.columns:
+        counts = _satellites_per_overpass(df, df["Lon"].median(), x, y, task)
+        df = df.assign(FRP=df["FRP"] / counts)
+    point_sum = float(df["FRP"].sum())
     raster_sum = float(sum(np.nansum(r) for r in rasters))
 
     # Independent oracle: the in-grid share of each detection's Gaussian mass.
     try:
-        transformer = Transformer.from_crs("EPSG:4326", task.crs, always_xy=True)
-        x, y = transformer.transform(df["Lon"].values, df["Lat"].values)
         expected = float(np.nansum(_expected_ingrid_splat(
             np.asarray(x), np.asarray(y), df["FRP"].to_numpy(dtype=float),
             task.bounds, task.shape, task.resolution)))

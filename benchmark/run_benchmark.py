@@ -11,9 +11,12 @@ cache regimes:
          on-disk cache) still hit the network. Repeated WARM_REPS times.
 
 Each event is run with --workers 1 (one event at a time) so the wall-clock time
-is attributable to that single event. Results are appended to results.jsonl and
-summarized to results_summary.json.
+is attributable to that single event. One JSON record per run is appended to
+benchmark/results.jsonl, which is cleared at the start of each invocation.
+
+There are no options: edit COLD_REPS / WARM_REPS below to change the repetitions.
 """
+import argparse
 import json
 import os
 import shutil
@@ -87,6 +90,10 @@ def run_event(event, regime, rep):
 
 
 def main():
+    # Parsed before anything is touched, so --help never starts a benchmark.
+    argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
+    ).parse_args()
     os.makedirs(OUT, exist_ok=True)
     os.makedirs(LOGDIR, exist_ok=True)
     events_path = os.path.join(ROOT, "events.txt")

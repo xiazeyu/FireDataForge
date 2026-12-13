@@ -17,6 +17,7 @@ Every frame of a time-series layer becomes one band, so a ``frp_daytime`` with
 9 frames is a 9-band GeoTIFF whose band descriptions are the observation times.
 """
 
+import json
 import logging
 import os
 from typing import Any, Optional
@@ -151,8 +152,19 @@ def export_event_dir(event_dir: str, output_dir: Optional[str] = None) -> int:
     info = load_numpy(os.path.join(event_dir, "task_info.npz"))
     task_info = ProcessingTask(**info.data[0])
 
+    current = None
+    try:
+        with open(os.path.join(event_dir, "task_summary.json")) as fh:
+            entries = json.load(fh)["layers"]
+        current = {name for entry in entries.values() if entry.get("status") == "ok"
+                   for name in entry.get("files", [])}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        pass  # Legacy directories may lack a usable summary.
+
     count = 0
     for path in layer_files(event_dir):
+        if current is not None and os.path.basename(path) not in current:
+            continue
         if export_layer(task_info, load_numpy(path), output_dir) is not None:
             count += 1
     return count
