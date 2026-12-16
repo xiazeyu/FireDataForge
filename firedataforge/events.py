@@ -1,6 +1,7 @@
 """Event resolution: fire-list reading/building, MTBS lookup order, and the
 ProcessingTask (grid + active-burning window)."""
 
+import contextlib
 import csv
 import logging
 import math
@@ -8,7 +9,12 @@ import os
 import tempfile
 import threading
 from datetime import datetime, timedelta
-from typing import Any, Optional
+from typing import Any, Iterator, Optional, TextIO
+
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None
 
 import geopandas as gpd
 import pandas as pd
@@ -22,7 +28,7 @@ from firedataforge.constants import (
     DEFAULT_FIRELIST_CACHE, FEDS_DIR, _apply_default_mode,
 )
 from firedataforge.sources.feds import (
-    feds_label_to_utc, find_event_gpkg, get_fire_progression_dates,
+    center_longitude, feds_label_to_utc, find_event_gpkg, get_fire_progression_dates,
     get_perimeter_bounds, get_perimeter_hull_wkt,
     index_event_gpkgs, read_perimeter_gdf,
 )
@@ -37,8 +43,7 @@ FIRELIST_FIELDS = ["Event_ID", "Year", "Ig_Date", "Ted", "Incid_Name", "Fire_Typ
                    "Asmnt_Type", "BurnBndAc", "IrwinID", "Map_ID",
                    "lon0", "lat0", "lon1", "lat1"]
 
-# Parsed fire lists, memoized by (path -> (mtime, records)) to avoid re-reading
-# the CSV for every event in a batch.
+# Memoized fire lists: path -> (mtime, records).
 _firelist_memo: dict[str, tuple[float, dict[str, dict]]] = {}
 
 
@@ -174,7 +179,7 @@ def _read_firelist_geo(path: str) -> dict[str, dict]:
         ig = _maybe_dt(row.get("Ig_Date"))
         year = (ig.year if ig else None) or _year_from_event_id(event_id)
         if year is None:
-            continue  # cannot place the fire in time -> skip
+            continue
         name = row.get("Incid_Name")
         acres = row.get("BurnBndAc")
         records[event_id] = {
@@ -232,6 +237,7 @@ def _resolve_fire_event(
     t_end = record.get("t_end")
     bounds = record["bounds"]
     aoi_wkt = None
+    t_end_estimated = False
 
     gpkg_path = find_event_gpkg(event_id, year, cache_dir=cache_dir)
     if gpkg_path is not None:
@@ -246,12 +252,13 @@ def _resolve_fire_event(
     else:
         # Convert local ignition date and FEDS end label to UTC at fire longitude.
         if bounds is not None:
-            lon = (bounds[0] + bounds[2]) / 2.0
+            lon = center_longitude(bounds[0], bounds[2])
             t_start = local_midnight_to_utc(t_start, lon)
             if t_end is not None:
                 t_end = feds_label_to_utc(t_end, lon)
         if t_end is None:
             t_end = t_start + timedelta(days=DEFAULT_FIRE_WINDOW_DAYS)
+            t_end_estimated = True
             log.warning(
                 f"No end date for {event_id} (no FEDS perimeter GeoPackage and no "
                 f"fire-list end date); estimating t_end = t_start + "
@@ -274,6 +281,7 @@ def _resolve_fire_event(
         t_end=t_end,
         bounds=bounds,
         aoi_wkt=aoi_wkt,
+        t_end_estimated=t_end_estimated,
     )
 
 
@@ -297,11 +305,61 @@ def _firelist_row(record: dict) -> dict:
     }
 
 
-_firelist_locks: dict[str, threading.Lock] = {}
+_firelist_locks: dict[str, threading.RLock] = {}
 
 
-def _firelist_lock(path: str) -> threading.Lock:
-    return _firelist_locks.setdefault(os.path.abspath(path), threading.Lock())
+def _firelist_lock(path: str) -> threading.RLock:
+    """Reentrant per-path lock serializing the writers of one fire list in this process."""
+    return _firelist_locks.setdefault(os.path.abspath(path), threading.RLock())
+
+
+@contextlib.contextmanager
+def _process_lock(directory: str) -> Iterator[None]:
+    """Exclude other processes that write fire lists in ``directory``. Not reentrant.
+
+    Locks the directory itself, so there is no lock file to leave behind. Without
+    ``fcntl`` (Windows) or on a file system that refuses the lock, such as NFS, only the
+    threads of this process are serialized.
+    """
+    fd = None
+    if fcntl is not None:
+        try:
+            fd = os.open(directory, os.O_RDONLY)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        except OSError as exc:
+            log.debug(f"Cannot lock {directory} against other processes: {exc}")
+            if fd is not None:
+                os.close(fd)
+                fd = None
+    try:
+        yield
+    finally:
+        if fd is not None:
+            fcntl.flock(fd, fcntl.LOCK_UN)  # closing is not enough if a child inherited it
+            os.close(fd)
+
+
+@contextlib.contextmanager
+def _replace_firelist(path: str, locked: bool = False) -> Iterator[TextIO]:
+    """Write a new version of ``path``, swapped in whole so readers never see part of it.
+
+    ``locked``: the caller already holds the :func:`_process_lock`.
+    """
+    parent = os.path.dirname(path) or "."
+    os.makedirs(parent, exist_ok=True)
+    with _firelist_lock(path):
+        fd, tmp = tempfile.mkstemp(dir=parent, prefix=f".{os.path.basename(path)}.", suffix=".part")
+        try:
+            with os.fdopen(fd, "w", newline="") as fh:
+                yield fh
+            _apply_default_mode(tmp)
+            # An append in another process must not write back a list it read before this.
+            with contextlib.nullcontext() if locked else _process_lock(parent):
+                os.replace(tmp, path)
+            _firelist_memo.pop(path, None)
+        finally:
+            if os.path.exists(tmp):
+                os.remove(tmp)
 
 
 def _append_to_firelist_cache(
@@ -314,17 +372,22 @@ def _append_to_firelist_cache(
     """
     if record.get("bounds") is None:
         return
-    with _firelist_lock(path):
+    parent = os.path.dirname(path) or "."
+    os.makedirs(parent, exist_ok=True)
+    with _firelist_lock(path), _process_lock(parent):
         if event_id in _read_firelist_csv(path):
             return
-        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-        write_header = not os.path.exists(path)
-        with open(path, "a", newline="") as fh:
+        with _replace_firelist(path, locked=True) as fh:
             writer = csv.DictWriter(fh, fieldnames=FIRELIST_FIELDS)
-            if write_header:
+            if os.path.exists(path):
+                with open(path, newline="") as src:
+                    old = src.read()
+                fh.write(old)
+                if not old.endswith("\n"):  # hand-edited file
+                    fh.write("\r\n")
+            else:
                 writer.writeheader()
             writer.writerow(_firelist_row(record))
-        _firelist_memo.pop(path, None)  # invalidate memo
 
 
 def build_firelist(
@@ -338,19 +401,8 @@ def build_firelist(
     network round-trip. End dates (``Ted``) are filled from local FEDS
     GeoPackages where present, otherwise left blank.
     """
-    parent = os.path.dirname(out_path) or "."
-    os.makedirs(parent, exist_ok=True)
-    with _firelist_lock(out_path):
-        fd, tmp = tempfile.mkstemp(dir=parent, prefix=f".{os.path.basename(out_path)}.", suffix=".part")
-        try:
-            with os.fdopen(fd, "w", newline="") as fh:
-                count = _write_firelist(fh, year_min)
-            _apply_default_mode(tmp)
-            os.replace(tmp, out_path)
-            _firelist_memo.pop(out_path, None)
-        finally:
-            if os.path.exists(tmp):
-                os.remove(tmp)
+    with _replace_firelist(out_path) as fh:
+        count = _write_firelist(fh, year_min)
     log.info(f"Wrote {count} events to {out_path}")
     return out_path
 
@@ -358,62 +410,44 @@ def build_firelist(
 def _write_firelist(fh, year_min: Optional[int]) -> int:
     seen: set[str] = set()
     count = 0
-    # The per-event "Fire progression dates" INFO log (from the FEDS module) is
-    # useful for a single event but floods the console across the ~30k fires
-    # scanned here; quiet that module to WARNING for the bulk build and restore
-    # it afterward, so single-event runs still report their window.
-    feds_log = logging.getLogger("firedataforge.sources.feds")
-    prev_level = feds_log.level
-    feds_log.setLevel(logging.WARNING)
-    # This scans the whole MTBS archive (~30k fires) and only checks which gpkgs
-    # exist locally; suppress on-demand fetching so it never tries to download
-    # thousands of fires from Zenodo.
-    from firedataforge.remote_archive import lazy_enabled, set_lazy_enabled
-    prev_lazy = lazy_enabled()
-    set_lazy_enabled(False)
-    # find_event_gpkg() rescans the whole archive on every call; doing that per
-    # fire across ~30k events walks the tree tens of thousands of times (minutes
-    # of pure directory stat'ing). Index every local GeoPackage once up front and
-    # resolve each event with an O(1) lookup instead.
-    try:
-        gpkg_index = index_event_gpkgs()
-        with tqdm(
-            desc="MTBS fire list", unit=" fires", disable=None, leave=False
-        ) as bar:
-            writer = csv.DictWriter(fh, fieldnames=FIRELIST_FIELDS)
-            writer.writeheader()
-            for record in iter_all_events(year_min=year_min):
-                event_id = record["event_id"]
-                if event_id in seen:
-                    continue
-                seen.add(event_id)
-                gpkg = gpkg_index.get(event_id)
-                if gpkg and record.get("t_end") is None:
-                    try:
-                        # Stored as a FEDS label, like the released list's
-                        # ``ted``; _resolve_fire_event converts it to UTC.
-                        _, record["t_end"] = get_fire_progression_dates(
-                            event_id, int(record["year"]), gpkg_path=gpkg,
-                            perimeter_gdf=read_perimeter_gdf(gpkg, utc=False))
-                    except Exception:
-                        pass
-                writer.writerow(_firelist_row(record))
-                count += 1
-                bar.update(1)
-                # The live bar already shows the running count; on a non-TTY (where
-                # the bar is auto-disabled) fall back to the periodic INFO log.
-                if bar.disable and count % 2000 == 0:
-                    log.info(f"  {count} events fetched...")
-            for event_id, meta in PROVISIONAL_IA.items():
-                if event_id in seen or (year_min and meta["year"] < year_min):
-                    continue
-                writer.writerow(_firelist_row({"event_id": event_id, **meta}))
-                seen.add(event_id)
-                count += 1
-                bar.update(1)
-    finally:
-        feds_log.setLevel(prev_level)
-        set_lazy_enabled(prev_lazy)
+    # Local files only: thousands of fires must not be fetched on demand. Index them
+    # once up front; find_event_gpkg() would walk the whole archive for every fire.
+    gpkg_index = index_event_gpkgs()
+    with tqdm(
+        desc="MTBS fire list", unit=" fires", disable=None, leave=False
+    ) as bar:
+        writer = csv.DictWriter(fh, fieldnames=FIRELIST_FIELDS)
+        writer.writeheader()
+        for record in iter_all_events(year_min=year_min):
+            event_id = record["event_id"]
+            if event_id in seen:
+                continue
+            seen.add(event_id)
+            gpkg = gpkg_index.get(event_id)
+            if gpkg and record.get("t_end") is None:
+                try:
+                    # Stored as a FEDS label, like the released list's
+                    # ``ted``; _resolve_fire_event converts it to UTC.
+                    _, record["t_end"] = get_fire_progression_dates(
+                        event_id, int(record["year"]), gpkg_path=gpkg,
+                        perimeter_gdf=read_perimeter_gdf(gpkg, utc=False),
+                        log_level=logging.DEBUG)
+                except Exception:
+                    pass
+            writer.writerow(_firelist_row(record))
+            count += 1
+            bar.update(1)
+            # The live bar already shows the running count; on a non-TTY (where
+            # the bar is auto-disabled) fall back to the periodic INFO log.
+            if bar.disable and count % 2000 == 0:
+                log.info(f"  {count} events fetched...")
+        for event_id, meta in PROVISIONAL_IA.items():
+            if event_id in seen or (year_min and meta["year"] < year_min):
+                continue
+            writer.writerow(_firelist_row({"event_id": event_id, **meta}))
+            seen.add(event_id)
+            count += 1
+            bar.update(1)
     return count
 
 
@@ -432,14 +466,12 @@ def get_fire_info(
     """
     for source in metadata_priority():
         if source == "feds":
-            # 1. Local FEDS-MTBS fire list (released GeoPackage or example CSV).
             record = read_feds_firelist().get(event_id)
             if record is not None and record.get("bounds") is not None:
                 log.info(f"Resolved {event_id} from the FEDS25MTBS fire list")
                 return _resolve_fire_event(event_id, record, cache_dir=cache_dir)
 
         elif source == "mtbs":
-            # 2. Self-built offline MTBS cache (mtbs_firelist.csv).
             record = _read_fire_cache(firelist_cache).get(event_id)
             if record is not None and record.get("bounds") is not None:
                 log.info(
@@ -448,7 +480,6 @@ def get_fire_info(
                 return _resolve_fire_event(event_id, record, cache_dir=cache_dir)
 
         elif source == "live" and use_mtbs_api:
-            # 3. Live MTBS service (+ Provisional IA); cache it for next time.
             record = query_mtbs(event_id)
             if record is not None:
                 log.info(
@@ -473,7 +504,6 @@ def get_fire_info(
         }
         return _resolve_fire_event(event_id, record, cache_dir=cache_dir)
 
-    # Not found anywhere.
     raise RuntimeError(
         f"Cannot resolve {event_id}: none of the enabled metadata sources "
         f"({' > '.join(metadata_priority())}) has it -- FEDS-MTBS fire list, offline "
@@ -504,12 +534,12 @@ def default_crs_for(bounds: tuple[float, float, float, float]) -> str:
     :data:`ALASKA_CRS` when the fire's centre is in Alaska, else
     :data:`DEFAULT_CRS`.
     """
-    lon, lat = (bounds[0] + bounds[2]) / 2.0, (bounds[1] + bounds[3]) / 2.0
+    lon, lat = center_longitude(bounds[0], bounds[2]), (bounds[1] + bounds[3]) / 2.0
     return ALASKA_CRS if _in_area_of_use(ALASKA_CRS, lon, lat) else DEFAULT_CRS
 
 
 def validate_projected_crs(crs: str) -> None:
-    """Raise ``ValueError`` unless ``crs`` is a projected, metre-based CRS."""
+    """Raise ``ValueError`` unless ``crs`` is projected with both horizontal axes in metres."""
     from pyproj import CRS
     from pyproj.exceptions import CRSError
 
@@ -528,9 +558,11 @@ def validate_projected_crs(crs: str) -> None:
             f"(the grid snaps the projected bounds to whole multiples of the "
             f"resolution). {hint}"
         )
-    units = {(ax.unit_name or "").lower() for ax in crs_obj.axis_info}
-    if not units & {"metre", "meter"}:
-        listed = ", ".join(sorted(u for u in units if u)) or "unknown"
+    # A compound CRS lists its vertical axis too, whose unit is irrelevant here.
+    horizontal = crs_obj.sub_crs_list[0] if crs_obj.is_compound else crs_obj
+    axes = horizontal.axis_info[:2]
+    if len(axes) != 2 or any(ax.unit_conversion_factor != 1.0 for ax in axes):
+        listed = ", ".join(sorted({ax.unit_name for ax in axes if ax.unit_name})) or "unknown"
         raise ValueError(
             f"Target CRS {crs!r} is projected but its axis units are {listed}, "
             f"not metres; --resolution and --buffer are in metres. {hint}"
@@ -545,7 +577,11 @@ def get_task_info(
     cache_dir: str = CACHE_DIR,
     aoi_mode: str = "tight",
 ) -> ProcessingTask:
-    """Build a :class:`ProcessingTask` by projecting bounds, buffering, and snapping to ``resolution``."""
+    """Build a :class:`ProcessingTask` by projecting bounds, buffering, and snapping to ``resolution``.
+
+    ``cache_dir`` is unused and only kept for existing callers: everything about the
+    FEDS GeoPackage was settled when ``fire_info`` was resolved.
+    """
     if resolution <= 0:
         raise ValueError(f"resolution must be positive, got {resolution}")
     if buffer < 0:
@@ -557,14 +593,6 @@ def get_task_info(
         raise ValueError(
             f"Unknown aoi_mode {aoi_mode!r}; expected 'tight' (grid built from the "
             f"fire's true projected perimeter) or 'bbox' (legacy lon/lat envelope).")
-
-    t_start, t_end = fire_info.t_start, fire_info.t_end
-
-    # Flag fallback t_end = t_start + DEFAULT_FIRE_WINDOW_DAYS when no gpkg exists.
-    t_end_estimated = (
-        find_event_gpkg(fire_info.event_id, fire_info.year, cache_dir=cache_dir) is None
-        and t_end == t_start + timedelta(days=DEFAULT_FIRE_WINDOW_DAYS)
-    )
 
     use_tight = aoi_mode == "tight" and fire_info.aoi_wkt is not None
     if use_tight:
@@ -604,13 +632,13 @@ def get_task_info(
         event_id=fire_info.event_id,
         name=fire_info.name,
         year=fire_info.year,
-        t_start=t_start,
-        t_end=t_end,
+        t_start=fire_info.t_start,
+        t_end=fire_info.t_end,
         resolution=resolution,
         bounds=target_bounds,
         shape=(height, width),
         crs=crs,
-        t_end_estimated=t_end_estimated,
+        t_end_estimated=fire_info.t_end_estimated,
         buffer=buffer,
         aoi_mode="tight" if use_tight else "bbox",
     )

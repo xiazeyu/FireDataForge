@@ -1,14 +1,7 @@
-"""Progress reporting for long-running downloads and bulk extraction.
+"""Progress-reporting downloads and atomic zip extraction.
 
-Wraps the ``urllib`` downloads and zip extraction used across FireDataForge with
-``tqdm`` bars. Every bar is created with ``disable=None``, so it shows live on an
-interactive terminal but auto-hides whenever stderr is not a TTY (logs, pipes,
-HPC batch jobs) -- the existing INFO logging then carries the same information.
-Bars use ``leave=False`` so a finished transfer leaves no clutter behind.
-
-Everything stays best-effort and matches the rest of the codebase's fail-soft
-style: a server that omits ``Content-Length`` simply yields an indeterminate
-(byte-counting) bar rather than an error.
+Uses ``tqdm`` with ``disable=None`` (auto-hides on non-TTY stderr) and
+``leave=False``; falls back cleanly when ``Content-Length`` is absent.
 """
 
 import os
@@ -40,11 +33,9 @@ class _RangeNotHonored(Exception):
 
 _USER_AGENT = "FireDataForge/0.1 (+https://github.com/xiazeyu/FireDataForge)"
 
-# 1 MiB read/copy block -- matches the buffer the old shutil.copyfileobj calls used.
 _CHUNK = 1024 * 1024
 
-# Below this size a multi-connection download is not worth the extra round trips,
-# so each segment must be at least this large or we fall back to a single stream.
+# Minimum per-segment size before using parallel HTTP range requests.
 _MIN_SPLIT = 8 * 1024 * 1024
 
 
@@ -88,6 +79,15 @@ def _single_download(
     """Stream the whole body over one connection into ``tmp``."""
     req = urllib.request.Request(url, headers=req_headers)
     with urllib.request.urlopen(req, timeout=timeout) as resp:
+        full = None
+        if getattr(resp, "status", None) == 206:
+            # Content-Length only describes the part, so it cannot catch this.
+            cr = (resp.headers.get("Content-Range") or "").strip()
+            parsed = _parse_content_range(cr)
+            if parsed is None or parsed[:2] != (0, parsed[2] - 1):
+                raise OSError(
+                    f"Unrequested partial response for {url} (Content-Range {cr!r})")
+            full = parsed[2]
         raw_cl = resp.headers.get("Content-Length")
         total = int(raw_cl) if raw_cl and raw_cl.isdigit() else None
         written = 0
@@ -103,10 +103,11 @@ def _single_download(
                 fh.write(block)
                 written += len(block)
                 bar.update(len(block))
-        if total is not None and written != total:
-            raise OSError(
-                f"Incomplete download for {url}: received {written} of {total} bytes"
-            )
+        for expected in (total, full):
+            if expected is not None and written != expected:
+                raise OSError(
+                    f"Incomplete download for {url}: received {written} of {expected} bytes"
+                )
 
 
 def _parallel_download(
@@ -237,6 +238,31 @@ def _probe_size(
         return None
 
 
+def extract_member(
+    zf: zipfile.ZipFile,
+    member: str | zipfile.ZipInfo,
+    dest_dir: str,
+    rel_path: Optional[str] = None,
+) -> str:
+    """Extract one file to ``dest_dir`` atomically and return its path.
+
+    ``rel_path`` overrides the member's own path below ``dest_dir``. zipfile only
+    checks the CRC once everything is written, so extracting in place would leave
+    a corrupt file behind where later runs read it. It is staged beside its final
+    place, since a subdirectory of ``dest_dir`` can be a mount of its own.
+    """
+    name = rel_path or (member if isinstance(member, str) else member.filename)
+    # Like zipfile, keep absolute names and ".." below dest_dir.
+    parts = [p for p in os.path.splitdrive(name.replace("/", os.sep))[1].split(os.sep)
+             if p not in ("", os.curdir, os.pardir)]
+    parent = os.path.join(dest_dir, *parts[:-1])
+    dest = os.path.join(parent, *parts[-1:])
+    os.makedirs(parent, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=parent, prefix=".extract-") as tmp:
+        os.replace(zf.extract(member, tmp), dest)
+    return dest
+
+
 def extract_zip_with_progress(
     zf: zipfile.ZipFile,
     dest_dir: str,
@@ -261,5 +287,8 @@ def extract_zip_with_progress(
         disable=None, leave=False,
     ) as bar:
         for info in infos:
-            zf.extract(info, dest_dir)
+            if info.is_dir():
+                zf.extract(info, dest_dir)
+            else:
+                extract_member(zf, info, dest_dir)
             bar.update(info.file_size)

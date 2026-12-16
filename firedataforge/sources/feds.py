@@ -31,8 +31,6 @@ log = logging.getLogger(__name__)
 # software cache. On-demand fetches only ever write to the cache (FEDS_CACHE_DIR).
 _FEDS_SEARCH_DIRS = (FEDS_DIR, FEDS_CACHE_DIR)
 
-# Provenance string shared by the perimeter/fireline layers (single source of truth
-# for the FEDS algorithm + dataset DOIs).
 _FEDS_SOURCE = (
     f"FEDS-MTBS; Chen et al. 2022, doi:{FEDS_MTBS_CHEN_DOI}; "
     f"dataset doi:{FEDS_MTBS_ZENODO_DOI}"
@@ -52,8 +50,11 @@ def find_event_gpkg(
     falls back to a recursive search so the GeoPackage is found regardless of which
     year subfolder (or archive-name variant) it lives in. If still not found, and
     on-demand fetching is enabled, the single fire is range-pulled from the
-    FEDS-MTBS Zenodo archive into the cache (fail-soft: returns ``None`` when the
-    fire is absent from the archive or the network is unavailable).
+    FEDS-MTBS Zenodo archive into the cache. ``None`` means the fire is not in the
+    archive (or fetching is disabled); an unreachable archive raises
+    :class:`~firedataforge.errors.ArchiveUnavailable` instead. Either answer sticks
+    for the rest of the process (cached file / known-absent set), so every later
+    lookup of one run agrees with the first.
 
     ``search_dirs`` defaults to the user archive plus the ``FEDS25MTBS`` subfolder
     of ``cache_dir``; the same cache subfolder is where any on-demand fetch lands.
@@ -71,8 +72,8 @@ def find_event_gpkg(
         if matches:
             return matches[0]
     # Imported lazily so the network path is never touched in offline setups.
-    from firedataforge.remote_archive import maybe_fetch_gpkg
-    return maybe_fetch_gpkg(
+    from firedataforge.remote_archive import fetch_gpkg
+    return fetch_gpkg(
         event_id, year, feds_dir=os.path.join(cache_dir, FEDS_CACHE_NAME))
 
 
@@ -115,11 +116,9 @@ def geometries_are_equal(geom1, geom2, threshold: float = 1e-4) -> bool:
     if geom1 is None or geom2 is None:
         return geom1 is None and geom2 is None
 
-    # Fast path: exact equality
     if geom1.equals(geom2):
         return True
 
-    # Check using symmetric difference ratio
     try:
         sym_diff = geom1.symmetric_difference(geom2)
         total_area = max(geom1.area, geom2.area, 1e-10)
@@ -141,6 +140,31 @@ def feds_label_to_utc(label: datetime, lon: float) -> datetime:
     return min(label + shift, end_of_day)
 
 
+def center_longitude(minx: float, maxx: float) -> float:
+    """Centre of a fire's longitude range, which may cross 180 deg.
+
+    A crossing shows up as ``minx > maxx`` (pyproj) or as a min/max envelope that
+    spans the long way round the globe (GeoPandas, MTBS).
+    """
+    lon = (minx + maxx) / 2.0
+    if minx > maxx or maxx - minx > 180.0:
+        lon += 180.0 if lon < 0 else -180.0
+    return lon
+
+
+def longitude_ranges(west: float, east: float) -> list[tuple[float, float]]:
+    """``west``..``east`` as ascending ranges within [-180, 180]: two when it crosses 180 deg.
+
+    Services and comparisons that want min <= max take each range in turn. The ends may
+    lie slightly beyond 180 deg after buffering.
+    """
+    if west < -180.0:
+        west += 360.0
+    if east > 180.0:
+        east -= 360.0
+    return [(west, east)] if west <= east else [(west, 180.0), (-180.0, east)]
+
+
 def feds_longitude(gpkg_path: str) -> float:
     """Centre longitude (EPSG:4326) of a fire's FEDS perimeter extent.
 
@@ -149,7 +173,7 @@ def feds_longitude(gpkg_path: str) -> float:
     """
     minx, _, maxx, _ = pyogrio.read_info(
         gpkg_path, layer="perimeter", force_total_bounds=True)["total_bounds"]
-    return (float(minx) + float(maxx)) / 2.0
+    return center_longitude(float(minx), float(maxx))
 
 
 def feds_times_to_utc(labels: pd.Series, lon: float) -> pd.Series:
@@ -182,8 +206,12 @@ def get_fire_progression_dates(
     gpkg_path: Optional[str] = None,
     cache_dir: str = CACHE_DIR,
     perimeter_gdf: Optional[gpd.GeoDataFrame] = None,
+    log_level: int = logging.INFO,
 ) -> tuple[datetime, datetime]:
-    """Return ``(t_start, t_end)`` spanning first-to-last perimeter growth in FEDS."""
+    """Return ``(t_start, t_end)`` spanning first-to-last perimeter growth in FEDS.
+
+    ``log_level`` is the level the dates are logged at (bulk callers lower it).
+    """
     if perimeter_gdf is None:
         if gpkg_path is None:
             gpkg_path = find_event_gpkg(event_id, year, cache_dir=cache_dir)
@@ -194,10 +222,8 @@ def get_fire_progression_dates(
             )
         perimeter_gdf = read_perimeter_gdf(gpkg_path)
 
-    # Sort by timestamp to ensure correct consecutive comparisons
     gdf = perimeter_gdf.sort_values('t').reset_index(drop=True)
 
-    # Get timestamps and geometries (skip None geometries)
     timestamps: list[datetime] = []
     geometries = []
 
@@ -210,31 +236,29 @@ def get_fire_progression_dates(
         raise ValueError(f"No valid geometries found for event {event_id}")
 
     if len(geometries) < 2:
-        # If there's only one frame, return it as both start and end
         return timestamps[0], timestamps[0]
 
-    # Find where consecutive frames differ (using threshold to filter floating-point noise)
-    # changes[i] is True if geometries[i] differs from geometries[i+1]
+    # changes[i] is True when geometries[i] differs from geometries[i+1].
     changes: list[bool] = []
     for i in range(len(geometries) - 1):
         changes.append(not geometries_are_equal(geometries[i], geometries[i + 1]))
 
-    # Find first change: t_start is the timestamp of the first frame that differs from the next
+    # t_start is the frame immediately before the first change.
     first_change_idx = 0
     for i, changed in enumerate(changes):
         if changed:
             first_change_idx = i
             break
 
-    # Find last change: t_end is the timestamp of the last frame that differs from the previous
-    # This is the frame after the last True in changes
+    # t_end is the frame immediately after the last change.
     last_change_idx = len(geometries) - 1
     for i in range(len(changes) - 1, -1, -1):
         if changes[i]:
-            last_change_idx = i + 1  # The frame after the change
+            last_change_idx = i + 1
             break
 
-    log.info(
+    log.log(
+        log_level,
         f"Fire progression dates: {timestamps[first_change_idx]} to {timestamps[last_change_idx]} "
         f"(frames {first_change_idx} to {last_change_idx} of {len(geometries)})"
     )
@@ -379,13 +403,12 @@ def perimeter_frames(
         if not (t_start <= timestamp <= t_end):
             continue
 
-        # Keep only frames that differ from the last one kept; the threshold
-        # comparison filters floating-point noise.
+        # Keep only frames that differ from the last kept geometry.
         if last_imported_geom is None or not geometries_are_equal(
                 geom, last_imported_geom):
             timestamps.append(timestamp)
             geometries.append(geom)
-            last_imported_geom = geom  # only update when actually imported
+            last_imported_geom = geom
 
     return timestamps, geometries
 
@@ -449,7 +472,6 @@ def process_feds25mtbs(
     """
     log.info(f"Processing FEDS25MTBS for event_id: {task_info.event_id}")
 
-    # Resolve across the user archive + software cache (and fetch on demand).
     gpkg_path = find_event_gpkg(task_info.event_id, task_info.year, cache_dir=cache_dir)
     assert gpkg_path is not None and os.path.exists(gpkg_path), (
         f"Error: FEDS25MTBS GeoPackage for {task_info.event_id} not found "
@@ -494,7 +516,6 @@ def process_fireline(
     """
     log.info(f"Processing fireline for event_id: {task_info.event_id}")
 
-    # Resolve across the user archive + software cache (and fetch on demand).
     gpkg_path = find_event_gpkg(task_info.event_id, task_info.year, cache_dir=cache_dir)
     assert gpkg_path is not None and os.path.exists(gpkg_path), (
         f"Error: FEDS25MTBS GeoPackage for {task_info.event_id} not found "
@@ -540,18 +561,15 @@ def process_fireline(
     gdf_lines = gpd.GeoDataFrame({'geometry': obs_geometries}, crs="EPSG:4326")
     gdf_lines = gdf_lines.to_crs(task_info.crs)
 
-    # Buffer line geometries by half the width to create corridors
     corridors = gdf_lines.geometry.buffer(width / 2.0).tolist()
 
-    # Bucket each observation into the axis frame that closes its interval:
-    # frame k covers (axis[k-1], axis[k]], and frame 0 also takes anything at or
-    # before axis[0]. bisect_left gives that index directly.
+    # Frame k covers (axis[k-1], axis[k]]; frame 0 also includes <= axis[0].
     buckets: list[list] = [[] for _ in axis]
     n_after_axis = 0
     for timestamp, corridor in zip(obs_timestamps, corridors):
         index = bisect_left(axis, timestamp)
         if index >= len(axis):
-            n_after_axis += 1  # observed after the last perimeter frame
+            n_after_axis += 1
             continue
         buckets[index].append(corridor)
 
@@ -609,7 +627,7 @@ def process_fireline_max_frp(
             unit="MW",
         )
 
-    # Build a circular structuring element with radius ~375 m
+    # Circular structuring element of radius width_m (default 375 m).
     width_m = fireline_data.note.get("width_m", 375.0)
     radius_px = max(int(round(width_m / task_info.resolution)), 1)
     diam = 2 * radius_px + 1
@@ -639,7 +657,6 @@ def process_fireline_max_frp(
 
         frp_raster = frp_rasters[best_idx].astype(np.float32)
 
-        # Label disconnected fireline segments
         labeled, n_segments = label(fl_mask.astype(np.uint8))
 
         out = np.zeros(task_info.shape, dtype=np.float32)
@@ -659,14 +676,11 @@ def process_fireline_max_frp(
             win = (slice(r0, r1), slice(c0, c1))
             seg_mask = labeled[win] == seg_id
 
-            # Dilate this segment's mask by 375 m to capture nearby FRP
             search_mask = binary_dilation(seg_mask, structure=struct)
 
-            # Max FRP within the dilated region of this segment
             masked_frp = frp_raster[win][search_mask]
             seg_max = float(masked_frp.max()) if masked_frp.size > 0 else 0.0
 
-            # Assign uniform value to this segment's pixels
             out[win][seg_mask] = seg_max
 
         result_rasters.append(out)
@@ -701,14 +715,12 @@ def signed_bwdist(im: np.ndarray) -> np.ndarray:
     Returns:
         Signed distance field array.
     """
-    # Ensure boolean
     im = im.astype(bool)
 
     # distance_transform_edt calculates distance to the nearest zero pixel
     inner_dist = distance_transform_edt(im)
     outer_dist = distance_transform_edt(~im)
 
-    # Inside is positive, outside is negative
     return inner_dist - outer_dist
 
 
@@ -741,16 +753,11 @@ def interp_shape(
     if not (0 <= precision <= 1):
         raise ValueError("Precision must be between 0 and 1")
 
-    # Get Signed Distance Functions
     sdf_a = signed_bwdist(array_a)
     sdf_b = signed_bwdist(array_b)
 
-    # Linear Interpolation of the SDFs
-    # Formula: (1 - t) * A + t * B
     interpolated_sdf = (1 - precision) * sdf_a + precision * sdf_b
 
-    # Threshold back to boolean
-    # Any value > 0 represents the inside of the new shape
     out = interpolated_sdf > 0
 
     return out
@@ -772,7 +779,6 @@ def interpolate_burn_perimeter(
     Returns:
         DataLayer with interpolated frames and timestamps.
     """
-    # Cannot interpolate if fewer than 2 frames
     if not data.data or len(data.data) < 2:
         return data
 
@@ -784,7 +790,6 @@ def interpolate_burn_perimeter(
     )
     new_timestamps = []
 
-    # Iterate through consecutive pairs
     for i in range(n_original - 1):
         curr_frame = data.data[i]
         next_frame = data.data[i + 1]
@@ -792,11 +797,9 @@ def interpolate_burn_perimeter(
         next_time = data.timestamps[i + 1]
         time_diff = next_time - curr_time
 
-        # Add original frame
         new_data_list.append(curr_frame)
         new_timestamps.append(curr_time)
 
-        # Generate intermediate frames
         steps = multiplier + 1
         for step in range(1, steps):
             t = step / steps
@@ -805,11 +808,9 @@ def interpolate_burn_perimeter(
             new_data_list.append(interp_frame)
             new_timestamps.append(interp_time)
 
-    # Add final frame
     new_data_list.append(data.data[-1])
     new_timestamps.append(data.timestamps[-1])
 
-    # Return new object with updated fields
     return replace(
         data,
         data=new_data_list,

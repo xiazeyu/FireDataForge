@@ -1,19 +1,12 @@
-"""Lazily pull single fires out of the FEDS-MTBS Zenodo zip via HTTP range requests.
+"""Range-fetch individual fires from the FEDS-MTBS Zenodo zip on demand.
 
-The published archive (``FEDS25MTBS.zip``, ~370 MB) is served by Zenodo with HTTP
-range support, and a zip stores its table of contents (the *central directory*) at
-the end of the file. So we can read just the central directory, then range-fetch the
-few KB belonging to one fire's GeoPackage -- no full download. When a requested fire
-is absent locally, :func:`maybe_fetch_gpkg` / :func:`maybe_fetch_firepix_year` drop
-it into the software cache (``cache/FEDS25MTBS/``) on demand; everything downstream
-then reads local files exactly as if the full archive had been unzipped.
+Reads only the remote zip central directory, then range-fetches individual
+GeoPackages or firepix CSVs into ``cache/FEDS25MTBS/``. :func:`download_full_feds_archive`
+downloads the full ~370 MB zip into ``datasets/``.
 
-:func:`download_full_feds_archive` is the opposite, user-directed path: it pulls the
-entire ~370 MB archive and unpacks it into the user-managed ``datasets/`` bucket.
-
-All network failures are swallowed (returning ``None``) so the pipeline stays
-fail-soft: if the fetch can't happen, the FEDS-derived layers simply skip. Set
-``FIREDATAFORGE_LAZY_FETCH=0`` to disable on-demand fetching entirely.
+Confirmed absence returns ``None``; network failures retry and raise
+:class:`ArchiveUnavailable` in :func:`fetch_gpkg` (``maybe_fetch_*`` return
+``None``). Set ``FIREDATAFORGE_LAZY_FETCH=0`` to disable on-demand fetching.
 """
 
 import io
@@ -22,9 +15,10 @@ import os
 import re
 import tempfile
 import threading
+import time
 import urllib.request
 import zipfile
-from typing import Optional
+from typing import Callable, Optional
 
 from firedataforge.constants import _apply_default_mode
 
@@ -32,13 +26,17 @@ _CONTENT_RANGE_RE = re.compile(r"^bytes\s+(\d+)-(\d+)/(\d+)$")
 
 from firedataforge.constants import (
     FEDS_CACHE_DIR, FEDS_DIR, FEDS_MTBS_FIRELIST_NAME, FEDS_MTBS_FIRELIST_URL,
-    FEDS_MTBS_ZIP_URL, LAZY_FETCH_DEFAULT,
+    FEDS_MTBS_YEARS, FEDS_MTBS_ZIP_URL, LAZY_FETCH_DEFAULT,
 )
+from firedataforge.errors import ArchiveUnavailable
 from firedataforge.progress import download_to_file, extract_zip_with_progress
 
 log = logging.getLogger(__name__)
 
 _USER_AGENT = "FireDataForge/0.1 (+https://github.com/xiazeyu/FireDataForge)"
+
+_FETCH_ATTEMPTS = 3
+_FETCH_BACKOFF_S = 1.0
 
 # Per-process state, guarded by ``_lock``: one open remote zip (whose central
 # directory we read once), a basename->member index, and a set of IDs known to be
@@ -51,7 +49,7 @@ _lazy_enabled = LAZY_FETCH_DEFAULT
 
 
 def set_lazy_enabled(enabled: bool) -> None:
-    """Toggle on-demand fetching (used to silence the bulk ``build_firelist`` scan)."""
+    """Toggle on-demand fetching for the whole process, every thread included."""
     global _lazy_enabled
     _lazy_enabled = enabled
 
@@ -127,21 +125,15 @@ class _HTTPRangeFile(io.RawIOBase):
         return data
 
 
-def _get_remote_zip() -> Optional[zipfile.ZipFile]:
+def _get_remote_zip() -> zipfile.ZipFile:
     """Open (once) the remote archive and index its members by basename.
 
-    Returns ``None`` if the archive can't be reached, so callers stay fail-soft.
     Caller must hold ``_lock``.
     """
     global _remote_zip
     if _remote_zip is not None:
         return _remote_zip
-    try:
-        rf = _HTTPRangeFile(FEDS_MTBS_ZIP_URL)
-        zf = zipfile.ZipFile(rf)
-    except Exception as exc:  # pragma: no cover - network dependent
-        log.warning(f"Could not open the FEDS-MTBS archive at {FEDS_MTBS_ZIP_URL}: {exc}")
-        return None
+    zf = zipfile.ZipFile(_HTTPRangeFile(FEDS_MTBS_ZIP_URL))
     _remote_zip = zf
     for name in zf.namelist():
         if not name.endswith("/"):
@@ -170,78 +162,89 @@ def _extract_member(zf: zipfile.ZipFile, member: str, dest_path: str) -> str:
     return dest_path
 
 
-def maybe_fetch_gpkg(
+def _fetch_member(basename: str, preferred: str, dest_for: Callable[[str], str]) -> Optional[str]:
+    """Range-extract the archive member called ``basename``; ``None`` if there is none.
+
+    Members resolve by basename so any archive directory layout works, with
+    ``preferred`` winning when it exists. ``dest_for`` maps the member name to its
+    local path.
+
+    Raises:
+        ArchiveUnavailable: If the archive still cannot be read after retries.
+    """
+    with _lock:
+        if basename in _absent:
+            return None
+        for attempt in range(_FETCH_ATTEMPTS):
+            try:
+                zf = _get_remote_zip()
+                member = (preferred if preferred in zf.NameToInfo
+                          else _member_by_basename.get(basename))
+                if member is None:
+                    _absent.add(basename)
+                    return None
+                dest = dest_for(member)
+                return dest if os.path.exists(dest) else _extract_member(zf, member, dest)
+            except Exception as exc:
+                log.warning(f"Could not fetch {basename} from {FEDS_MTBS_ZIP_URL} "
+                            f"(attempt {attempt + 1}/{_FETCH_ATTEMPTS}): {exc}")
+                if attempt + 1 == _FETCH_ATTEMPTS:
+                    raise ArchiveUnavailable(
+                        f"Could not read {basename} from the FEDS-MTBS archive at "
+                        f"{FEDS_MTBS_ZIP_URL}: {exc}") from exc
+                time.sleep(_FETCH_BACKOFF_S * 2 ** attempt)
+    return None
+
+
+def fetch_gpkg(
     event_id: str, year: Optional[int] = None, feds_dir: str = FEDS_CACHE_DIR
 ) -> Optional[str]:
-    """Range-fetch ``<event_id>.gpkg`` from the Zenodo archive, or ``None``.
+    """Range-fetch ``<event_id>.gpkg`` from the Zenodo archive.
 
     Drops the fire into the software cache (``feds_dir``, ``cache/FEDS25MTBS/``
-    by default), preserving the archive's ``<year>/<event_id>.gpkg`` layout.
-    Returns the local path on success. No-op (``None``) when lazy fetching is
-    disabled, the fire is not in the archive, or the network is unavailable.
+    by default), preserving the archive's ``<year>/<event_id>.gpkg`` layout, and
+    returns the local path. ``None`` means that the fire is not in the archive or
+    that lazy fetching is disabled.
+
+    Raises:
+        ArchiveUnavailable: If the archive still cannot be read after retries.
     """
     if not _lazy_enabled:
         return None
-    key = f"gpkg:{event_id}"
-    # When the year is known the cache path is predictable; short-circuit on a
-    # local hit before any network round-trip (mirrors maybe_fetch_firepix_year).
+    basename = f"{event_id}.gpkg"
     if year is not None:
-        dest = os.path.join(feds_dir, str(year), f"{event_id}.gpkg")
+        dest = os.path.join(feds_dir, str(year), basename)
         if os.path.exists(dest):
             return dest
-    with _lock:
-        if key in _absent:
+        # Skip network for years outside the archive.
+        if not FEDS_MTBS_YEARS[0] <= year <= FEDS_MTBS_YEARS[1]:
             return None
-        zf = _get_remote_zip()
-        if zf is None:
-            return None
-        # Resolve by basename so any archive directory layout (with or without a
-        # top-level wrapper folder) works; prefer the conventional <year>/ path.
-        member = None
-        if year is not None and f"{year}/{event_id}.gpkg" in zf.NameToInfo:
-            member = f"{year}/{event_id}.gpkg"
-        else:
-            member = _member_by_basename.get(f"{event_id}.gpkg")
-        if member is None:
-            _absent.add(key)
-            return None
-        # Preserve the archive's <year>/<event_id>.gpkg layout under the local root.
-        dest = os.path.join(feds_dir, member)
-        if os.path.exists(dest):
-            return dest
-        try:
-            return _extract_member(zf, member, dest)
-        except Exception as exc:  # pragma: no cover - network dependent
-            log.warning(f"Could not fetch {member}: {exc}")
-            return None
+    return _fetch_member(basename, f"{year}/{basename}",
+                         lambda member: os.path.join(feds_dir, member))
+
+
+def maybe_fetch_gpkg(
+    event_id: str, year: Optional[int] = None, feds_dir: str = FEDS_CACHE_DIR
+) -> Optional[str]:
+    """Fail-soft :func:`fetch_gpkg`: ``None`` also when the archive is unreachable."""
+    try:
+        return fetch_gpkg(event_id, year, feds_dir)
+    except ArchiveUnavailable:
+        return None
 
 
 def maybe_fetch_firepix_year(year: int, firepix_dir: str) -> Optional[str]:
     """Range-fetch ``firepix/Firepix_<year>.csv`` from the Zenodo archive, or ``None``."""
     if not _lazy_enabled:
         return None
-    key = f"firepix:{year}"
     basename = f"Firepix_{year}.csv"
     dest = os.path.join(firepix_dir, basename)
-    with _lock:
-        if os.path.exists(dest):
-            return dest
-        if key in _absent:
-            return None
-        zf = _get_remote_zip()
-        if zf is None:
-            return None
-        # Match by basename so the entry resolves regardless of the archive's
-        # internal directory layout (e.g. with or without a wrapper folder).
-        member = _member_by_basename.get(basename)
-        if member is None:
-            _absent.add(key)
-            return None
-        try:
-            return _extract_member(zf, member, dest)
-        except Exception as exc:  # pragma: no cover - network dependent
-            log.warning(f"Could not fetch {member}: {exc}")
-            return None
+    if os.path.exists(dest):
+        return dest
+    try:
+        return _fetch_member(basename, basename, lambda member: dest)
+    except ArchiveUnavailable:
+        return None
 
 
 def _stream_download(
@@ -282,23 +285,11 @@ def download_feds_firelist(dest_dir: str = FEDS_DIR) -> Optional[str]:
 def download_full_feds_archive(
     dest_dir: str = FEDS_DIR, include_firelist: bool = False
 ) -> str:
-    """Download and unpack the *entire* FEDS-MTBS archive into ``dest_dir``.
+    """Download and unpack the full ~370 MB ``FEDS25MTBS.zip`` into ``dest_dir``.
 
-    The opposite of the lazy per-fire path: pulls the full ~370 MB
-    ``FEDS25MTBS.zip`` from Zenodo and extracts every GeoPackage and the firepix
-    CSVs into the user-managed ``datasets/`` bucket so all fires resolve locally
-    with no further network access. Use this when trading disk for bandwidth (e.g.
-    processing many fires); otherwise the on-demand range fetch into ``cache/`` is
-    enough.
-
-    The GeoPackages already carry each fire's geometry, active-burning window, and
-    bounds, so the only thing they lack is the human-readable fire name + acreage.
-    That metadata is a *separate* choice (see :func:`download_feds_firelist` and the
-    setup wizard), so ``include_firelist`` defaults to ``False`` -- the 280 MB
-    ``fireslist_FEDS25MTBS_2012-2024.geojson`` is fetched only when explicitly
-    requested.
-
-    Returns ``dest_dir``.
+    Unpacks all GeoPackages and firepix CSVs for offline use. The separate ~280 MB
+    ``fireslist_FEDS25MTBS_2012-2024.geojson`` is only downloaded when
+    ``include_firelist=True``. Returns ``dest_dir``.
     """
     os.makedirs(dest_dir, exist_ok=True)
     tmp_zip = os.path.join(dest_dir, "_FEDS25MTBS.zip")
@@ -313,7 +304,6 @@ def download_full_feds_archive(
         if os.path.exists(tmp_zip):
             os.remove(tmp_zip)
     log.info(f"Full FEDS-MTBS archive unpacked into {dest_dir}")
-    # The summary fire list is a separate Zenodo file (not inside the zip).
     if include_firelist:
         download_feds_firelist(dest_dir)
     return dest_dir

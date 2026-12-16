@@ -53,13 +53,15 @@ Run the interactive wizard on first use (or anytime via `--setup`):
 python main.py --setup
 ```
 
-Everything is optional. The pipeline is **fail-soft**: missing credentials or unreachable services only skip the dependent layers and record the reason in `task_summary.json`. Environment variables always override `.env`.
+Credentials are optional. See the table for available fallbacks. Environment variables override `.env`.
+
+For 2012–2024 fires, if the FEDS-MTBS archive remains unreachable after retries, the event ends in `error` instead of using a guessed 15-day window. Set `FIREDATAFORGE_LAZY_FETCH=0` for offline-only archive lookup.
 
 | Dependency | Config | Unlocks | Fallback if absent |
 |------------|--------|---------|--------------------|
 | Google Earth Engine | `earthengine authenticate` + `set_project` (optional `EARTHENGINE_PROJECT`) | `elevation`, `terrain_rgb`, `building_height`, `landcover`, `lai`, `sentinel2_rgb` | Those layers skipped |
 | NASA FIRMS key | `FIRMS_MAP_KEY` ([free key](https://firms.modaps.eosdis.nasa.gov/api/map_key/)) | `frp_daytime`, `frp_nighttime` (any year via Area API) | Pre-2025 uses FEDS firepix; else local `datasets/FIRMS/` CSVs or skipped |
-| FEDS-MTBS archive | Optional `datasets/FEDS25MTBS/` | `burn_perimeter`, `fireline`, `fireline_max_frp`, masked FRP, tight window | Auto-streamed per fire from [Zenodo](https://doi.org/10.5281/zenodo.20187962) into `cache/` (disable with `FIREDATAFORGE_LAZY_FETCH=0`) |
+| FEDS-MTBS archive | Optional `datasets/FEDS25MTBS/` | `burn_perimeter`, `fireline`, `fireline_max_frp`, masked FRP, tight window | Auto-streamed per fire from [Zenodo](https://doi.org/10.5281/zenodo.20187962) into `cache/` |
 | None | — | `canopy_bulk_density`, `canopy_cover`, `wui`, `recent_burn`, `hrrr` | Public services; HRRR starts 2014-09-30 (CONUS) / 2018-09-17 (AK) |
 
 **On-disk buckets:**
@@ -120,7 +122,6 @@ Any valid MTBS Event ID works — unknown IDs are resolved live from [mtbs.gov](
 | `-t, --interpolation` | Intermediate SDF perimeter frames between timesteps | 0 |
 | `--cache_dir` | Root directory for on-the-fly caches | `cache` |
 | `--only` | Comma-separated subset of features to run | all |
-| `--convert-legacy` | Recursively convert 0.1 pickled `.npy` files to `.npz` and exit | - |
 | `-v, --verbose` | Verbose logging | False |
 
 **`--only` layer names** (each matches an output filename stem; convenience aliases: `landfire` = `canopy_bulk_density,canopy_cover`, `hrrr` = `r2,u10,v10`):
@@ -166,7 +167,7 @@ output/CA3432611848120191010/
 └── r2.npz, u10.npz, v10.npz # (T, h, w) float on coarser ~500 m HRRR grid
 ```
 
-A full run removes unmanaged stale FDF layer files it did not reproduce. A partial (`--only`) rerun keeps older files on disk and records any unrefreshed files from the requested group under `stale_files` — **always skip `stale_files` when reading an event directory**.
+A full run removes managed layers it did not regenerate. `--only` keeps unselected layers. In scripts, use `firedataforge.io.current_files(event_dir)` to skip stale layers.
 
 ### Reading & Running from Python
 
@@ -199,18 +200,18 @@ python examples/ml_dataloader.py output              # PyTorch Dataset stacking 
 python examples/fire_spread_demo.py output/<event>   # NumPy cellular fire-spread demo
 ```
 
-GeoTIFF exports carry pixels, CRS, affine transform, and per-band timestamps (skipping `stale_files`), while `.npz` remains canonical for full metadata (`note`, `categories`, provenance). See [`validation/README.md`](validation/README.md) and [`benchmark/README.md`](benchmark/README.md) for quantitative validation and timing scripts.
+GeoTIFF exports carry pixels, CRS, affine transform, and per-band timestamps, while `.npz` remains canonical for full metadata (`note`, `categories`, provenance). See [`validation/README.md`](validation/README.md) and [`benchmark/README.md`](benchmark/README.md) for quantitative validation and timing scripts.
 
 <details>
 <summary><strong>Version history (0.3 / 0.2)</strong></summary>
 
-- **Changed in 0.3 (`SCHEMA_VERSION = "3.0"`):** Same `.npz` container (`load_numpy` still reads `2.0` `.npz` and `0.1` `.npy`), but values and timestamps changed — regenerate older outputs instead of mixing them.
+- **Changed in 0.3 (`SCHEMA_VERSION = "3.0"`):** Values and timestamps changed. Regenerate older outputs before combining them with new ones.
   - All timestamps standardized to UTC.
   - Pre-fire LANDFIRE selected per fire year directly from USGS image services (no GEE); post-fire border fills tracked in `note`. Pre-fire Sentinel-2 window (`-180 d`, fallback `-365 d`).
   - VIIRS FRP averaged over contributing satellites and normalized inside the perimeter; `fireline_max_frp` matches its frame's own day/night overpass.
   - Alaska support (`EPSG:3338`, HRRR-Alaska 3-hourly, wind rotated to task CRS).
   - Partial reruns record `stale_files` + `run_counts`; `--only` exits non-zero when all requested layers fail.
-- **Changed in 0.2 (`SCHEMA_VERSION = "2.0"`):** Replaced pickled 0.1 `.npy` layers with compressed `.npz` (~5× smaller). Migrate old trees in place with `python main.py --convert-legacy output/`.
+- **Changed in 0.2 (`SCHEMA_VERSION = "2.0"`):** Introduced compressed `.npz` layers.
 
 </details>
 
@@ -234,7 +235,7 @@ GeoTIFF exports carry pixels, CRS, affine transform, and per-band timestamps (sk
 }
 ```
 
-- `counts` summarizes the whole directory; `run_counts` summarizes only the latest invocation. Even an `"ok"` layer group can carry `stale_files` if only part of the group was rewritten.
+- `counts` summarizes the whole directory; `run_counts` summarizes only the latest invocation.
 - **HRRR grid & coverage:** `r2`/`u10`/`v10` share `bounds` and `crs` on a coarser ~500 m grid (`current_resolution`; derive their grid from `bounds` + array shape, not `coordinates.npz`). Wind vectors `(u10, v10)` are rotated onto the task CRS axes (`+x` right, `+y` up). Events outside CONUS + Alaska (e.g., Hawaii, Puerto Rico) exit with `"status": "excluded"`.
 
 ```
@@ -319,8 +320,8 @@ LF2016 stops at the US border; unmapped cells are filled from LF2023 (`filled_fr
 <details>
 <summary><strong>FEDS-MTBS, FIRMS, WorldCover &amp; Global WUI reference details</strong></summary>
 
-- **Event resolution order:** FEDS GeoPackage supplies bounds and active window (`t_start`/`t_end`); name/acreage resolve via `FEDS-MTBS fire list` (`fireslist_examples.csv` / `fireslist_FEDS25MTBS_2012-2024.geojson`, 7,739 fires) → `cache/mtbs_firelist.csv` (~30k MTBS fires) → live `mtbs.gov` → fallback to Event ID. Without a GeoPackage (e.g. pre-2012 / post-2024), `t_end` falls back to `t_start + 15 days` (`t_end_estimated: true`), FEDS layers skip, and other layers grid on the MTBS bbox.
-- **FEDS-MTBS streaming:** Individual `.gpkg` files and yearly firepix CSVs are byte-range fetched on demand from Zenodo into `cache/FEDS25MTBS/`. For full offline use, download `FEDS25MTBS.zip` into `datasets/FEDS25MTBS/` via `--setup`.
+- **Event resolution order:** FEDS GeoPackage supplies bounds and active window (`t_start`/`t_end`); name/acreage resolve via `FEDS-MTBS fire list` (`fireslist_examples.csv` / `fireslist_FEDS25MTBS_2012-2024.geojson`, 7,739 fires) → `cache/mtbs_firelist.csv` (~30k MTBS fires) → live `mtbs.gov` → fallback to Event ID. When the archive has no GeoPackage for the fire (e.g. pre-2012 / post-2024), `t_end` falls back to `t_start + 15 days` (`t_end_estimated: true`), FEDS layers skip, and other layers grid on the MTBS bbox.
+- **FEDS-MTBS streaming:** Individual `.gpkg` files and yearly firepix CSVs are byte-range fetched on demand from Zenodo into `cache/FEDS25MTBS/`. Use `--setup` to download the full archive for offline use.
 - **FIRMS (VIIRS S-NPP + NOAA-20, SP + NRT):** Streamed in ≤5-day chunks via `FIRMS_MAP_KEY` and cached in `cache/FIRMS/<event_id>.csv`. Offline fallback scans `datasets/FIRMS/` for `fire_archive_SV-C2_*.csv` and `fire_nrt_SV-C2_*.csv`.
 - **Global WUI (EQUI7, 10 m):** Required tiles (~32 KB each) are byte-range streamed from SILVIS Lab `NA.zip` into `cache/GlobalWUI/X..._Y.../WUI.tif`, or read locally from `datasets/GlobalWUI/`.
 - **ESA WorldCover classes (`landcover`):** `10` Tree, `20` Shrubland, `30` Grassland, `40` Cropland, `50` Built-up, `60` Bare/Sparse, `70` Snow/Ice, `80` Water, `90` Wetland, `95` Mangroves, `100` Moss/Lichen.

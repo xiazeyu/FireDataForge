@@ -1,16 +1,19 @@
 """NIFC InteragencyFirePerimeterHistory: most-recent burn year per pixel."""
 
+import itertools
 import json
 import logging
-import re
+from datetime import datetime
 
 import geopandas as gpd
 import numpy as np
+import shapely
 from pyproj import Transformer
 from rasterio import features
 from rasterio.transform import from_origin
 
 from firedataforge.schemas import DataLayer, ProcessingTask
+from firedataforge.sources.feds import longitude_ranges
 
 log = logging.getLogger(__name__)
 
@@ -93,6 +96,24 @@ def _query_ifph(base_url: str, where: str, bbox_4326: str) -> list:
     return feats
 
 
+def _is_calendar_date(text: str) -> bool:
+    """Whether ``text`` is a real date written as exactly YYYYMMDD."""
+    try:
+        return datetime.strptime(text, "%Y%m%d").strftime("%Y%m%d") == text
+    except ValueError:
+        return False
+
+
+def _geometry_key(geometry: dict | None) -> bytes | None:
+    """Comparable form of a GeoJSON geometry, ignoring vertex order and float noise."""
+    try:
+        geom = shapely.set_precision(
+            shapely.geometry.shape(geometry), 1e-6, mode="pointwise")
+        return geom.normalize().wkb
+    except Exception:  # absent or malformed; skipped when rasterizing
+        return None
+
+
 def download_nifc_perimeters(
     task_info: ProcessingTask,
     lookback_years: int = 5,
@@ -121,10 +142,11 @@ def download_nifc_perimeters(
     min_lon, min_lat, max_lon, max_lat = transformer.transform_bounds(
         *task_info.bounds, densify_pts=21
     )
-    bbox_4326 = f"{min_lon},{min_lat},{max_lon},{max_lat}"
+    # The service swaps the ends of a reversed envelope, which would query everything
+    # but the AOI, so a box across 180 deg is asked for in two parts.
+    bboxes_4326 = [f"{west},{min_lat},{east},{max_lat}"
+                   for west, east in longitude_ranges(min_lon, max_lon)]
 
-    # Prior-year fires unconditionally; same-year fires only if DATE_CUR is a
-    # valid same-year YYYYMMDD string strictly before this event's t_start.
     year_start_yyyymmdd = f"{year}0101"
     where = (
         f"(FIRE_YEAR_INT >= {year_min} AND FIRE_YEAR_INT < {year}) OR "
@@ -135,13 +157,14 @@ def download_nifc_perimeters(
     if year >= 2020 and year_min <= 2029:
         urls.append(NIFC_IFPH_2020S_URL)
 
-    # The same underlying record can come back from both services; dedupe on the
-    # requested attribute tuple so it is counted once. Distinct copies of one
+    # The same underlying record can come back from both services or boxes; dedupe on the
+    # requested attributes plus the geometry so it is counted once. Attributes alone
+    # are not enough: unnamed or sparse records share them. Distinct copies of one
     # incident (e.g. a CALFIRE and a WFIGS perimeter with different DATE_CUR)
     # are intentionally kept.
     feats: list = []
     seen_rows: set = set()
-    for base_url in urls:
+    for base_url, bbox_4326 in itertools.product(urls, bboxes_4326):
         for feat in _query_ifph(base_url, where, bbox_4326):
             props = feat.get("properties") or {}
             key = (
@@ -150,6 +173,7 @@ def download_nifc_perimeters(
                 props.get("SOURCE"),
                 props.get("DATE_CUR"),
                 props.get("GIS_ACRES"),
+                _geometry_key(feat.get("geometry")),
             )
             if key in seen_rows:
                 continue
@@ -161,7 +185,6 @@ def download_nifc_perimeters(
         f"for years {year_min}–{year} across {len(urls)} service(s)"
     )
 
-    # Output grid (matches process_feds25mtbs convention).
     t_minx, _, _, t_maxy = task_info.bounds
     transform = from_origin(t_minx, t_maxy, task_info.resolution, task_info.resolution)
     out_arr = np.full(task_info.shape, np.nan, dtype=np.float32)
@@ -177,7 +200,7 @@ def download_nifc_perimeters(
             yr_int = int(yr_val)
             if yr_int == year:
                 raw_dc = str(props.get("DATE_CUR") or "").strip()
-                if not re.fullmatch(r"\d{8}", raw_dc) or not (
+                if not _is_calendar_date(raw_dc) or not (
                     year_start_yyyymmdd <= raw_dc < tstart_yyyymmdd
                 ):
                     log.debug(

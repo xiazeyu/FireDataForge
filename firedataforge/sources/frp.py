@@ -27,10 +27,11 @@ from firedataforge.constants import (
     _apply_default_mode,
 )
 from firedataforge.errors import LayerUnavailable
+from firedataforge.io import _file_lock
 from firedataforge.schemas import DataLayer, ProcessingTask
 from firedataforge.sources.feds import (
     FEDS_HALF_STEP, FEDS_OVERPASS_HOURS, feds_label_to_utc, feds_longitude,
-    feds_times_to_utc, find_event_gpkg,
+    feds_times_to_utc, find_event_gpkg, longitude_ranges,
 )
 
 log = logging.getLogger(__name__)
@@ -134,10 +135,14 @@ def _firms_cache_covers(meta_path: str, requested: dict, eps: float = 1e-6) -> b
         # (+1 day margin for NRT latency / UTC day rollover).
         if fetched_at < req_end + timedelta(days=1):
             return False
+        # Older slices have no lon_ranges: across 180 deg they were fetched with a
+        # reversed box, which contains no range and so is fetched again.
+        req_lon, cached_lon = (d.get("lon_ranges") or [(d["min_lon"], d["max_lon"])]
+                               for d in (requested, cached))
         spatial = (
-            requested["min_lon"] >= cached["min_lon"] - eps
+            all(any(west >= lo - eps and east <= hi + eps for lo, hi in cached_lon)
+                for west, east in req_lon)
             and requested["min_lat"] >= cached["min_lat"] - eps
-            and requested["max_lon"] <= cached["max_lon"] + eps
             and requested["max_lat"] <= cached["max_lat"] + eps
         )
         temporal = req_start >= cached_start and req_end <= cached_end
@@ -311,6 +316,20 @@ def _firms_add_time(df: pd.DataFrame) -> pd.DataFrame:
     return df.drop(columns=["acq_date", "acq_time"])
 
 
+# FIRMS spells each satellite differently across products and archive vintages.
+_SATELLITE_NAMES = {
+    "N": "N", "NPP": "N", "SNPP": "N", "SUOMINPP": "N",
+    "1": "N20", "N20": "N20", "J1": "N20", "NOAA20": "N20", "JPSS1": "N20",
+    "2": "N21", "N21": "N21", "J2": "N21", "NOAA21": "N21", "JPSS2": "N21",
+}
+
+
+def _normalize_satellite(names: pd.Series) -> pd.Series:
+    """Map FIRMS satellite spellings to ``N`` / ``N20`` / ``N21`` (others unchanged)."""
+    keys = names.astype(str).str.upper().str.replace(r"[\s_-]+|VIIRS", "", regex=True)
+    return keys.map(_SATELLITE_NAMES).fillna(keys)
+
+
 def _read_firms_slice(source) -> pd.DataFrame:
     """Validate each API chunk and cached slice, including header-only CSVs."""
     df = pd.read_csv(source, dtype={"acq_time": str})
@@ -441,25 +460,19 @@ def _load_firms_data(
         *task_info.bounds, densify_pts=21
     )
 
-    # Add buffer
     min_lon -= buffer_deg
     max_lon += buffer_deg
     min_lat -= buffer_deg
     max_lat += buffer_deg
+    lon_ranges = longitude_ranges(min_lon, max_lon)
 
     # Time bounds: the event's FEDS steps in UTC (FIRMS acq times are UTC).
     t_start, t_end = _frp_window(task_info)
 
-    # Gather candidate source frames (each carrying the FIRMS_USECOLS schema plus
-    # a parsed ``t`` column). Prefer streaming the exact slice from the FIRMS Area
-    # API when a MAP_KEY is configured; otherwise fall back to the bundled archive
-    # CSVs so existing local setups keep working.
     source_frames: list[pd.DataFrame] = []
     map_key = _firms_map_key()
 
     if map_key:
-        # Streaming path: download only this event's bbox + date window and cache
-        # the (small) result in the software cache so repeated runs never re-fetch.
         firms_cache_dir = os.path.join(cache_dir, FIRMS_CACHE_NAME)
         cache_path = os.path.join(firms_cache_dir, f"{task_info.event_id}.csv")
         meta_path = os.path.join(firms_cache_dir, f"{task_info.event_id}.meta.json")
@@ -467,13 +480,17 @@ def _load_firms_data(
         requested = {
             "min_lon": min_lon, "min_lat": min_lat,
             "max_lon": max_lon, "max_lat": max_lat,
+            "lon_ranges": lon_ranges,
             "t_start": t_start.isoformat(), "t_end": t_end.isoformat(),
             "sources": list(FIRMS_API_SOURCES),
             "complete": _to_naive_utc(now_utc) >= _to_naive_utc(t_end) + timedelta(days=1),
             "fetched_at": now_utc.isoformat(timespec="seconds"),
             "schema": _FIRMS_META_SCHEMA,
         }
-        with _lock_for_path(cache_path):
+        if not os.path.isdir(cache_dir):
+            os.makedirs(cache_dir, exist_ok=True)
+        lock_path = os.path.join(cache_dir, f".{FIRMS_CACHE_NAME}.{task_info.event_id}.lock")
+        with _lock_for_path(cache_path), _file_lock(lock_path, create=True):
             raw = None
             if os.path.exists(cache_path) and _firms_cache_covers(meta_path, requested):
                 log.info(f"Using cached FIRMS slice: {cache_path}")
@@ -487,10 +504,11 @@ def _load_firms_data(
                     f"({min_lon:.4f},{min_lat:.4f},{max_lon:.4f},{max_lat:.4f}) "
                     f"{t_start.date()}..{t_end.date()}"
                 )
-                raw = _fetch_firms_area(
-                    min_lon, min_lat, max_lon, max_lat, t_start, t_end, map_key
-                )
-                os.makedirs(firms_cache_dir, exist_ok=True)
+                parts = [
+                    _fetch_firms_area(west, min_lat, east, max_lat, t_start, t_end, map_key)
+                    for west, east in lon_ranges
+                ]
+                raw = pd.concat([p for p in parts if len(p)] or parts[:1], ignore_index=True)
                 # Remove any stale sidecar before replacing the CSV so a crash
                 # between the two writes cannot pair a new CSV with old meta.
                 if os.path.exists(meta_path):
@@ -502,10 +520,8 @@ def _load_firms_data(
         if len(raw):
             source_frames.append(_firms_add_time(raw))
     else:
-        # Fallback path: filter the bundled full-archive CSVs.
         for firms_file in _firms_archives(firms_dir):
             filepath = os.path.join(firms_dir, firms_file)
-            # Check cache first
             if filepath in _firms_cache:
                 log.info(f"Using cached {firms_file} ({len(_firms_cache[filepath]):,} points)")
                 df = _firms_cache[filepath]
@@ -513,7 +529,6 @@ def _load_firms_data(
                 log.info(f"Loading {firms_file} (this may take a moment for large files)...")
                 df = _firms_add_time(pd.read_csv(filepath, usecols=FIRMS_USECOLS))
 
-                # Cache for future use
                 _firms_cache[filepath] = df
                 log.info(f"  Cached {len(df):,} points from {firms_file}")
 
@@ -530,14 +545,12 @@ def _load_firms_data(
         log.warning("No FIRMS data found for the specified bounds and time range")
         return pd.DataFrame(columns=['Lat', 'Lon', 'FRP', 'Confidence', 'DNFlag', 't', 'Event_ID', 'Satellite'])
 
-    # Apply exact spatial + temporal filtering to every source frame.
     all_data = []
     for df in source_frames:
         spatial_mask = (
             (df['latitude'] >= min_lat) &
             (df['latitude'] <= max_lat) &
-            (df['longitude'] >= min_lon) &
-            (df['longitude'] <= max_lon)
+            np.logical_or.reduce([df['longitude'].between(*r) for r in lon_ranges])
         )
         temporal_mask = (df['t'] >= t_start) & (df['t'] <= t_end)
         filtered = df[spatial_mask & temporal_mask].copy()
@@ -551,8 +564,10 @@ def _load_firms_data(
 
     combined = pd.concat(all_data, ignore_index=True)
 
-    # Remove duplicates (same location and time from different files)
-    combined = combined.drop_duplicates(subset=['latitude', 'longitude', 't'])
+    # The same detection can come from several files or products (SP and NRT). Two
+    # satellites at the same place and time are two measurements: keep both.
+    combined['satellite'] = _normalize_satellite(combined['satellite'])
+    combined = combined.drop_duplicates(subset=['latitude', 'longitude', 't', 'satellite'])
 
     # Format output to match Firepix format
     output = pd.DataFrame({
@@ -563,7 +578,7 @@ def _load_firms_data(
         'DNFlag': combined['daynight'],
         't': combined['t'],
         'Event_ID': task_info.event_id,
-        'Satellite': combined['satellite'].astype(str),
+        'Satellite': combined['satellite'],
     })
 
     log.info(f"Total FIRMS points loaded: {len(output)}")
@@ -599,9 +614,6 @@ def _load_firepix_data(
         cache_path = os.path.join(
             firepix_cache_dir, f"Firepix_{task_info.year}.csv")
         if not os.path.exists(cache_path):
-            # On-demand: range-pull this year's firepix from the FEDS-MTBS Zenodo
-            # archive into the cache (fail-soft -> still missing if disabled /
-            # offline / absent).
             from firedataforge.remote_archive import maybe_fetch_firepix_year
             maybe_fetch_firepix_year(task_info.year, firepix_cache_dir)
         filepath = cache_path
@@ -620,7 +632,6 @@ def _load_firepix_data(
             _firepix_cache[filepath] = df
             log.info(f"  Cached {len(df):,} firepix points for year {task_info.year}")
 
-    # Filter by event_id
     df = df[df["Event_ID"] == task_info.event_id].copy()
 
     if df.empty:
@@ -681,7 +692,6 @@ def _gaussian_splat_rasterize(
     for pxi, pyi, val in zip(px, py, np.asarray(values, dtype=float)):
         cols = int(np.round(pxi)) + offsets
         rows = int(np.round(pyi)) + offsets
-        # Squared distance from the point to each cell centre
         dx_sq = (cols + 0.5 - pxi) ** 2
         dy_sq = (rows + 0.5 - pyi) ** 2
         wx = np.exp(-dx_sq / (2 * sigma_pixels**2))
@@ -769,9 +779,13 @@ def _overpass_stamp(
     the grid already, FIRMS acquisition times (spread over ~2 h, more at high
     latitude) are snapped to it.
     """
-    mid = times.median()
-    base = mid.normalize() - pd.Timedelta(days=1)
     hours = {'day': (12,), 'night': (0,)}.get(time_of_day, (0, 12))
+    return _nearest_feds_stamp(times.median(), lon, hours)
+
+
+def _nearest_feds_stamp(mid: pd.Timestamp, lon: float, hours: tuple[int, ...]) -> datetime:
+    """The UTC FEDS stamp nearest ``mid`` among the steps labelled ``hours``."""
+    base = mid.normalize() - pd.Timedelta(days=1)
     stamps = [feds_label_to_utc(base + pd.Timedelta(days=d, hours=h), lon)
               for d in range(3) for h in hours]
     return min(stamps, key=lambda st: abs(pd.Timestamp(st) - mid))
@@ -797,6 +811,20 @@ def _overpass_groups(
                    else centre - interval_hours / 2.0)
     edge = pd.Timedelta(hours=start_local - lon / 15.0)
     return (t - edge).dt.floor(f"{interval_hours}h") + edge
+
+
+def _group_stamp(last: pd.Timestamp, lon: float, interval_hours: int) -> datetime:
+    """UTC stamp of an ``'all'`` group (see :func:`_overpass_groups`) whose latest detection is ``last``.
+
+    A group may span several overpasses and is complete only with the last one that
+    contributed, so it takes that overpass's stamp: an earlier one would show a reader
+    detections from its future. Groups hold whole half-days, so no two share a stamp.
+    Intervals that are not a multiple of 12 h cut half-days and get ``last`` itself.
+    """
+    if interval_hours % 12:
+        return pd.Timestamp(last).to_pydatetime()
+    half_day = _overpass_groups(pd.Series([last]), lon, 12).iloc[0]
+    return _nearest_feds_stamp(half_day + FEDS_HALF_STEP, lon, (0, 12))
 
 
 def _rasterize_fire_points(
@@ -835,7 +863,9 @@ def _rasterize_fire_points(
     for tg in tqdm(time_groups, desc="Rasterizing FRP"):
         group = df[df["time_group"] == tg]
 
-        target_time = _overpass_stamp(group["t"], lon, time_of_day)
+        target_time = (_overpass_stamp(group["t"], lon, time_of_day)
+                       if time_of_day in ('day', 'night')
+                       else _group_stamp(group["t"].max(), lon, time_interval_hours))
 
         # Drop stray points from adjacent overpasses (+2 h slack on FIRMS for hourly rounding / AK cap).
         if time_of_day in ('day', 'night'):
@@ -851,8 +881,11 @@ def _rasterize_fire_points(
 
         # FIRMS window-edge slack must never advance a day/night frame
         # into the following FEDS step, even for the latest detection.
-        mask_time = (target_time if time_of_day in ("day", "night")
-                     else group["t"].max().to_pydatetime() + FEDS_HALF_STEP)
+        if time_of_day == "all" and time_interval_hours == 12:
+            # One overpass: at most half a step before its perimeter.
+            mask_time = group["t"].max().to_pydatetime() + FEDS_HALF_STEP
+        else:
+            mask_time = target_time
         mask = _get_perimeter_mask_for_time(mask_time, perimeter_masks, perimeter_timestamps)
         if perimeter_masks and mask is None:
             log.warning(f"No observed perimeter at or before {mask_time}, skipping FRP frame")
@@ -927,8 +960,12 @@ def process_frp(
 
     Uses FEDS firepix for pre-2025 events with a perimeter, else NASA FIRMS (averaged
     over contributing satellites). Masking is applied when ``perimeter_data`` is given.
+
+    An ``'all'`` frame is stamped with, and masked by the perimeter of, the last overpass
+    it contains. ``time_interval_hours`` that is not a multiple of 12 cuts overpasses, so
+    those frames are stamped with their last detection and masked by the latest perimeter
+    known by then.
     """
-    # Determine output name and source suffix based on time_of_day
     if time_of_day == 'day':
         output_name = "frp_daytime"
         source_suffix = " - Day"
@@ -947,7 +984,6 @@ def process_frp(
 
     log.info(f"Year: {task_info.year}, Time range: {task_info.t_start} to {task_info.t_end}")
 
-    # Perimeter masks (empty when no FEDS perimeter is provided -> unmasked FRP).
     masked = perimeter_data is not None
     if perimeter_data is not None:
         perimeter_masks, perimeter_timestamps = _get_perimeter_masks_from_data(perimeter_data)
@@ -956,9 +992,6 @@ def process_frp(
         perimeter_masks, perimeter_timestamps = [], []
         log.info("No FEDS perimeter available; producing unmasked FRP from FIRMS")
 
-    # Load the source-selected, window-clipped, day/night-filtered points. The
-    # source string mirrors the selection _load_frp_points applies (firepix for
-    # pre-2025 fires with a perimeter, else NASA FIRMS).
     source = (f"FEDS25MTBS Firepix (VIIRS Active Fire){source_suffix}"
               if masked and task_info.year < 2025
               else f"NASA FIRMS (VIIRS Active Fire){source_suffix}")
@@ -969,7 +1002,6 @@ def process_frp(
     if time_of_day == 'all':
         log.info(f"Total fire points: {n_points}")
 
-    # Build note dictionary
     use_firepix = masked and task_info.year < 2025
     if use_firepix:
         frp_sources = ["FEDS25MTBS_firepix"]
@@ -1004,7 +1036,6 @@ def process_frp(
             note=note,
         )
 
-    # Rasterize fire points to grid with perimeter masking
     rasters, timestamps = _rasterize_fire_points(
         df, task_info, perimeter_masks, perimeter_timestamps, time_interval_hours,
         time_of_day=time_of_day, lon=_frp_longitude(task_info, cache_dir))

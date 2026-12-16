@@ -23,7 +23,6 @@ Usage:
 """
 
 import argparse
-import json
 import os
 import sys
 
@@ -31,7 +30,8 @@ import matplotlib.pyplot as plt
 from matplotlib.colors import ListedColormap, BoundaryNorm, TwoSlopeNorm
 import numpy as np
 
-from main import DATA_EXT, layer_files, load_numpy, resolve_path
+from firedataforge.io import current_files, event_read_lock
+from main import DATA_EXT, layer_files, load_numpy
 
 # ESA WorldCover land cover classes
 LANDCOVER_CLASSES = {
@@ -75,9 +75,7 @@ PLOT_CONFIG = {
                             # the rare high-CBD areas remain identifiable.
                             'vmax_percentile': 98, 'over_color': 'magenta'},
     'canopy_cover': {'cmap': 'Greens', 'label': 'Canopy Cover (%)',
-                     # Same treatment as CBD: clip to 98th percentile and
-                     # highlight the densest pixels in magenta so they
-                     # don't compress the rest of the dynamic range.
+                     # Same 98th-percentile clip + magenta over-range as CBD.
                      'vmax_percentile': 98, 'over_color': 'magenta'},
     'r2': {'cmap': 'RdBu', 'label': 'Relative Humidity (%)',
            # Diverging palette centered at 50%: red = dry, blue = wet.
@@ -94,8 +92,7 @@ PLOT_CONFIG = {
     'landcover': {'cmap': 'tab20', 'label': 'Land Cover Class'},
     'recent_burn': {'cmap': 'plasma', 'label': 'Most-Recent Burn Year (NIFC IFPH)'},
     'lai': {'cmap': 'YlGn', 'label': 'LAI (m²/m²)',
-            # Same long-tailed distribution as CBD/canopy cover; clip to
-            # 98th percentile and flag the densest pixels in magenta.
+            # Same 98th-percentile clip + magenta over-range as CBD.
             'vmax_percentile': 98, 'over_color': 'magenta'},
     'sentinel2_rgb': {'cmap': None, 'label': 'Satellite (RGB)'},
     'terrain_rgb': {'cmap': None, 'label': 'Terrain (Colored Shaded-Relief)'},
@@ -129,11 +126,9 @@ def plot_single_layer(ax, data, title, cmap='viridis', vmin=None, vmax=None, nor
 
 def plot_landcover(ax, data, title):
     """Plot land cover data with discrete legend showing only present classes."""
-    # Find unique values present in data
     unique_values = np.unique(data)
     unique_values = unique_values[unique_values != 0]  # Exclude NoData (0)
     
-    # Filter to only known classes
     present_classes = [v for v in unique_values if v in LANDCOVER_CLASSES]
     
     if not present_classes:
@@ -155,12 +150,11 @@ def plot_landcover(ax, data, title):
     norm = BoundaryNorm(bounds, cmap.N)
     masked = np.ma.masked_where(~np.isin(data, present_classes), data)
     
-    # Plot
     im = ax.imshow(masked, cmap=cmap, norm=norm, interpolation='nearest')
     ax.set_title(title, fontsize=10)
     ax.axis('off')
     
-    # Create a colorbar with class labels (same size as other colorbars for alignment)
+    # Match other colorbars' size for alignment.
     cbar = plt.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
 
     # Place each tick at the center of its color segment so the labels line up.
@@ -179,11 +173,9 @@ def plot_wui(ax, data, title):
     - Gray tones for urban and other non-WUI areas
     - 0 (water/NoData) and 255 (missing tile) are masked as light neutral background.
     """
-    # Find unique values present in data
     unique_values = np.unique(data)
     unique_values = unique_values[unique_values != 0]  # Exclude Water/NoData (0)
     
-    # Filter to only known WUI classes (1-8)
     present_classes = [v for v in unique_values if v in WUI_CLASSES]
     
     if not present_classes:
@@ -205,12 +197,10 @@ def plot_wui(ax, data, title):
     norm = BoundaryNorm(bounds, cmap.N)
     masked = np.ma.masked_where(~np.isin(data, present_classes), data)
     
-    # Plot
     im = ax.imshow(masked, cmap=cmap, norm=norm, interpolation='nearest')
     ax.set_title(title, fontsize=10)
     ax.axis('off')
     
-    # Create a colorbar with class labels
     cbar = plt.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
     # Center each tick on its color segment so the labels line up.
     tick_locs = [(bounds[i] + bounds[i + 1]) / 2 for i in range(len(present_classes))]
@@ -225,7 +215,6 @@ def _render_layer(ax, name: str, plot_data: np.ndarray, title: str, config: dict
     Shared by the overview grid and the per-channel plots so both apply the
     same colormaps, percentile clipping, diverging norms, and discrete legends.
     """
-    # RGB images (sentinel2_rgb / terrain_rgb) - 3D array with shape (H, W, 3)
     if plot_data.ndim == 3 and plot_data.shape[2] == 3:
         im = ax.imshow(plot_data)
         ax.set_title(title, fontsize=10)
@@ -238,7 +227,6 @@ def _render_layer(ax, name: str, plot_data: np.ndarray, title: str, config: dict
     elif name == 'wui':
         plot_wui(ax, plot_data, title)
     else:
-        # Resolve dynamic color limits / norms from config.
         vmin = config.get('vmin')
         vmax = config.get('vmax')
         norm = None
@@ -272,44 +260,34 @@ def _render_layer(ax, name: str, plot_data: np.ndarray, title: str, config: dict
 
 def _current_layer_files(event_path: str) -> list[str]:
     """Return layer paths from ``event_path``, excluding stale/failed files per ``task_summary.json``."""
-    paths = layer_files(event_path)
-    try:
-        with open(os.path.join(event_path, "task_summary.json")) as fh:
-            entries = json.load(fh)["layers"]
-        if not isinstance(entries, dict):
-            return paths
-        current = {
-            name
-            for entry in entries.values()
-            if isinstance(entry, dict) and entry.get("status") == "ok"
-            for name in (entry.get("files") or [])
-        }
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        return paths  # legacy directories without a usable task_summary.json
-    return [p for p in paths if os.path.basename(p) in current]
+    current = current_files(event_path)
+    return [p for p in layer_files(event_path)
+            if current is None or os.path.basename(p) in current]
 
 
 def _file_is_current(event_path: str, filename: str) -> bool:
     """True unless ``task_summary.json`` marks ``filename`` outside ``ok`` entries."""
-    try:
-        with open(os.path.join(event_path, "task_summary.json")) as fh:
-            entries = json.load(fh)["layers"]
-        if not isinstance(entries, dict):
-            return True
-        current = {
-            name
-            for entry in entries.values()
-            if isinstance(entry, dict) and entry.get("status") == "ok"
-            for name in (entry.get("files") or [])
-        }
-        return filename in current
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        return True
+    current = current_files(event_path)
+    return current is None or filename in current
 
 
+def _locked_plot(func):
+    """Keep the summary and all data loaded for one plot on the same generation."""
+    from functools import wraps
+
+    @wraps(func)
+    def locked(event_id, output_dir="output", *args, **kwargs):
+        with event_read_lock(os.path.join(output_dir, event_id)):
+            return func(event_id, output_dir, *args, **kwargs)
+    return locked
+
+
+@_locked_plot
 def plot_event_data(event_id: str, output_dir: str = 'output', show: bool = False,
-                    features: list[str] | None = None, pdf: bool = False):
+                    features: list[str] | None = None, pdf: bool = False) -> bool:
     """Load and plot all data for a fire event as a single overview grid.
+
+    Returns whether a figure was made (``False`` when no requested feature is available).
 
     Args:
         event_id: Fire event ID.
@@ -325,7 +303,6 @@ def plot_event_data(event_id: str, output_dir: str = 'output', show: bool = Fals
     if not os.path.exists(event_path):
         raise FileNotFoundError(f"Directory not found: {event_path}")
     
-    # Find current raster layer files (excluding task_info, coordinates, and stale/failed files)
     data_files = [os.path.basename(p) for p in _current_layer_files(event_path)]
 
     if not data_files:
@@ -333,7 +310,6 @@ def plot_event_data(event_id: str, output_dir: str = 'output', show: bool = Fals
 
     print(f"Found {len(data_files)} data files for event: {event_id}")
 
-    # Optionally filter to a user-specified subset of features
     if features:
         requested = [f.strip() for f in features if f.strip()]
         available = {os.path.splitext(f)[0]: f for f in data_files}
@@ -344,7 +320,7 @@ def plot_event_data(event_id: str, output_dir: str = 'output', show: bool = Fals
         data_files = [available[name] for name in requested if name in available]
         if not data_files:
             print("Error: none of the requested features are available; nothing to plot.")
-            return
+            return False
         print(f"Plotting {len(data_files)} selected feature(s): {', '.join(os.path.splitext(f)[0] for f in data_files)}")
     
     # burn_perimeter renders two panels (first + last timestep), but only when
@@ -359,9 +335,8 @@ def plot_event_data(event_id: str, output_dir: str = 'output', show: bool = Fals
     
     if n_plots == 0:
         print("No plottable data files found.")
-        return
+        return False
     
-    # Calculate grid dimensions (5 figures per row)
     n_cols = min(5, n_plots)
     n_rows = (n_plots + n_cols - 1) // n_cols
     
@@ -372,13 +347,12 @@ def plot_event_data(event_id: str, output_dir: str = 'output', show: bool = Fals
     )
     fig.suptitle(f'Fire Event: {event_id}', fontsize=14, fontweight='bold')
     
-    # Flatten axes for easy iteration
     if n_plots == 1:
         axes = [axes]
     else:
         axes = axes.flatten() if n_plots > 1 else [axes]
     
-    plot_idx = 0  # Track current plot index separately
+    plot_idx = 0
     for filename in data_files:
         filepath = os.path.join(event_path, filename)
         data_obj = load_numpy(filepath)
@@ -388,9 +362,7 @@ def plot_event_data(event_id: str, output_dir: str = 'output', show: bool = Fals
         config_key = 'recent_burn' if name.startswith('recent_burn_') else name
         config = PLOT_CONFIG.get(config_key, {'cmap': 'viridis', 'label': name})
         
-        # Get the first frame (or only frame for static data)
         if data_obj.data and len(data_obj.data) > 0:
-            # For burn_perimeter, plot both first and last timestep
             if name == 'burn_perimeter' and len(data_obj.data) > 1:
                 frames_to_plot = [
                     (0, data_obj.data[0], "First"),
@@ -400,7 +372,6 @@ def plot_event_data(event_id: str, output_dir: str = 'output', show: bool = Fals
                 frames_to_plot = [(0, data_obj.data[0], None)]
             
             for frame_idx, plot_data, frame_label in frames_to_plot:
-                # Handle non-array data (like task_info)
                 if not isinstance(plot_data, np.ndarray):
                     axes[plot_idx].text(0.5, 0.5, f'{name}\n(non-array data)', 
                                   ha='center', va='center', transform=axes[plot_idx].transAxes)
@@ -408,14 +379,12 @@ def plot_event_data(event_id: str, output_dir: str = 'output', show: bool = Fals
                     plot_idx += 1
                     continue
                 
-                # Build title with metadata
                 title = config['label']
                 if data_obj.unit:
                     title = f"{name} ({data_obj.unit})"
                 if data_obj.native_resolution:
                     title += f" @ {data_obj.native_resolution}m"
                 
-                # For time series data, show frame info
                 if len(data_obj.data) > 1:
                     if frame_label:
                         actual_frame_num = frame_idx + 1 if frame_idx >= 0 else len(data_obj.data)
@@ -425,7 +394,6 @@ def plot_event_data(event_id: str, output_dir: str = 'output', show: bool = Fals
                 
                 _render_layer(axes[plot_idx], name, plot_data, title, config)
 
-                # Print stats (only once per data file, ignoring NaN/inf)
                 if frame_label is None or frame_label == "First":
                     finite = plot_data[np.isfinite(plot_data)]
                     if finite.size:
@@ -443,15 +411,12 @@ def plot_event_data(event_id: str, output_dir: str = 'output', show: bool = Fals
             axes[plot_idx].axis('off')
             plot_idx += 1
 
-    # Hide unused subplots
     for idx in range(n_plots, len(axes)):
         axes[idx].axis('off')
     
-    # Tight layout with reduced padding between panels
     plt.tight_layout(pad=0.4, w_pad=0.3, h_pad=0.5,
                      rect=(0, 0, 1, 0.97))
     
-    # Save figure (PNG always; PDF only when requested)
     output_fig = os.path.join(event_path, 'overview.png')
     plt.savefig(output_fig, dpi=300, bbox_inches='tight')
     print(f"\nSaved overview plot to: {output_fig}")
@@ -466,6 +431,7 @@ def plot_event_data(event_id: str, output_dir: str = 'output', show: bool = Fals
         plt.show()
     else:
         plt.close()
+    return True
 
 
 def plot_time_series(event_id: str, layer_name: str, output_dir: str = 'output',
@@ -478,22 +444,22 @@ def plot_time_series(event_id: str, layer_name: str, output_dir: str = 'output',
     """
     if data_obj is None:
         event_path = os.path.join(output_dir, event_id)
-        filepath = resolve_path(
-            os.path.join(event_path, f'{layer_name}{DATA_EXT}'))
+        with event_read_lock(event_path):
+            filepath = os.path.join(event_path, f'{layer_name}{DATA_EXT}')
 
-        if not os.path.exists(filepath):
-            raise FileNotFoundError(f"File not found: {filepath}")
-        if not _file_is_current(event_path, os.path.basename(filepath)):
-            raise FileNotFoundError(
-                f"Layer '{layer_name}' is stale or failed per task_summary.json: {filepath}"
-            )
+            if not os.path.exists(filepath):
+                raise FileNotFoundError(f"File not found: {filepath}")
+            if not _file_is_current(event_path, os.path.basename(filepath)):
+                raise FileNotFoundError(
+                    f"Layer '{layer_name}' is stale or failed per task_summary.json: {filepath}"
+                )
 
-        data_obj = load_numpy(filepath)
+            data_obj = load_numpy(filepath)
     n_frames = len(data_obj.data)
     
     if n_frames <= 1:
-        print(f"{layer_name} has only {n_frames} frame(s). Use plot_event_data instead.")
-        return
+        raise ValueError(
+            f"{layer_name} has only {n_frames} frame(s). Use plot_event_data instead.")
     
     print(f"Plotting {n_frames} frames for {layer_name}")
     
@@ -512,7 +478,6 @@ def plot_time_series(event_id: str, layer_name: str, output_dir: str = 'output',
     config_cmap = PLOT_CONFIG.get(config_key, {}).get('cmap')
     cmap = cmap_map.get(layer_name) or config_cmap or 'Reds'
     
-    # Compute shared color range across finite pixels in all frames
     all_vals = [f for f in data_obj.data if isinstance(f, np.ndarray)]
     finite_mins = []
     finite_maxs = []
@@ -573,7 +538,6 @@ def plot_time_series(event_id: str, layer_name: str, output_dir: str = 'output',
                                 0.15 / fig_w, cbar_h])
         fig.colorbar(images[0], cax=cbar_ax, label=f"{layer_name}{unit}")
     
-    # Save figure
     output_fig = os.path.join(output_dir, event_id, f'{layer_name}_timeseries.png')
     plt.savefig(output_fig, dpi=300, bbox_inches='tight')
     print(f"\nSaved time series plot to: {output_fig}")
@@ -584,11 +548,13 @@ def plot_time_series(event_id: str, layer_name: str, output_dir: str = 'output',
         plt.close()
 
 
-def plot_all_time_series(event_id: str, output_dir: str = 'output', show: bool = False):
+@_locked_plot
+def plot_all_time_series(event_id: str, output_dir: str = 'output', show: bool = False) -> int:
     """Plot a time series figure for every multi-frame layer of an event.
 
     Scans the event's layer files and renders one time-series PNG per layer
     that has more than one frame. Single-frame (static) layers are skipped.
+    Returns the number of figures made.
     """
     event_path = os.path.join(output_dir, event_id)
     if not os.path.exists(event_path):
@@ -610,18 +576,18 @@ def plot_all_time_series(event_id: str, output_dir: str = 'output', show: bool =
         print(f'No multi-frame time-series layers found for {event_id}')
     else:
         print(f'\nDone — {plotted} time-series PNG(s) saved to {event_path}')
+    return plotted
 
 
-def plot_channel(event_id: str, data_obj, name: str, event_path: str):
-    """Plot a single channel and save it as its own PNG."""
+def plot_channel(event_id: str, data_obj, name: str, event_path: str) -> bool:
+    """Plot a single channel and save it as its own PNG. Returns whether there was one to plot."""
     # recent_burn_<N>_yrs share one config entry keyed on the prefix.
     config_key = 'recent_burn' if name.startswith('recent_burn_') else name
     config = PLOT_CONFIG.get(config_key, {'cmap': 'viridis', 'label': name})
 
     if not data_obj.data or len(data_obj.data) == 0:
-        return
+        return False
 
-    # For burn_perimeter, plot first and last frame side by side
     if name == 'burn_perimeter' and len(data_obj.data) > 1:
         fig, axes = plt.subplots(1, 2, figsize=(10, 4))
         fig.suptitle(f'{event_id} — {config["label"]}', fontsize=13, fontweight='bold')
@@ -639,7 +605,7 @@ def plot_channel(event_id: str, data_obj, name: str, event_path: str):
     else:
         plot_data = data_obj.data[0]
         if not isinstance(plot_data, np.ndarray):
-            return
+            return False
 
         title = config['label']
         if data_obj.unit:
@@ -658,10 +624,12 @@ def plot_channel(event_id: str, data_obj, name: str, event_path: str):
     plt.savefig(out_path, dpi=300, bbox_inches='tight')
     plt.close()
     print(f'  Saved: {out_path}')
+    return True
 
 
-def plot_all_channels(event_id: str, output_dir: str = 'output'):
-    """Plot every data channel for an event as separate PNG files."""
+@_locked_plot
+def plot_all_channels(event_id: str, output_dir: str = 'output') -> int:
+    """Plot every data channel for an event as separate PNG files. Returns their number."""
     event_path = os.path.join(output_dir, event_id)
     if not os.path.exists(event_path):
         raise FileNotFoundError(f'Directory not found: {event_path}')
@@ -672,13 +640,16 @@ def plot_all_channels(event_id: str, output_dir: str = 'output'):
 
     print(f'Plotting {len(paths)} channels for event: {event_id}')
 
+    plotted = 0
     for path in paths:
         data_obj = load_numpy(path)
-        plot_channel(event_id, data_obj, data_obj.name, event_path)
+        plotted += plot_channel(event_id, data_obj, data_obj.name, event_path)
 
-    print(f'\nDone — {len(paths)} channel PNGs saved to {event_path}')
+    print(f'\nDone — {plotted} channel PNGs saved to {event_path}')
+    return plotted
 
 
+@_locked_plot
 def plot_event(event_id: str, output_dir: str = 'output', show: bool = False,
                features: list[str] | None = None, pdf: bool = False,
                mode: str = 'all'):
@@ -688,13 +659,19 @@ def plot_event(event_id: str, output_dir: str = 'output', show: bool = False,
         mode: 'overview' (combined grid), 'channels' (one PNG per layer),
             'timeseries' (one figure per multi-frame layer), 'both' (overview +
             channels), or 'all' (default: overview + channels + timeseries).
+
+    Raises:
+        ValueError: If not a single figure came out of the requested mode(s).
     """
+    plotted = 0
     if mode in ('overview', 'both', 'all'):
-        plot_event_data(event_id, output_dir, show, features=features, pdf=pdf)
+        plotted += plot_event_data(event_id, output_dir, show, features=features, pdf=pdf)
     if mode in ('channels', 'both', 'all'):
-        plot_all_channels(event_id, output_dir)
+        plotted += plot_all_channels(event_id, output_dir)
     if mode in ('timeseries', 'all'):
-        plot_all_time_series(event_id, output_dir, show)
+        plotted += plot_all_time_series(event_id, output_dir, show)
+    if not plotted:
+        raise ValueError(f"nothing to plot for {event_id} in mode '{mode}'")
 
 
 def parse_batch_input(batch_input: str, output_dir: str = 'output') -> list[str]:
@@ -708,7 +685,6 @@ def parse_batch_input(batch_input: str, output_dir: str = 'output') -> list[str]
     Returns:
         List of event IDs to process.
     """
-    # Check if it's a file
     if os.path.isfile(batch_input):
         print(f"Reading event IDs from file: {batch_input}")
         with open(batch_input, 'r') as f:
@@ -716,7 +692,6 @@ def parse_batch_input(batch_input: str, output_dir: str = 'output') -> list[str]
         print(f"Found {len(event_ids)} event IDs in file")
         return event_ids
     
-    # Otherwise treat as comma-separated
     event_ids = [eid.strip() for eid in batch_input.split(',') if eid.strip()]
     print(f"Parsed {len(event_ids)} event IDs from input")
     return event_ids
@@ -770,7 +745,6 @@ def plot_batch(
             failed += 1
             print(f"✗ Failed: {event_id} - {e}")
     
-    # Summary
     print("\n" + "=" * 60)
     print("BATCH PLOTTING COMPLETE")
     print(f"  Total events: {len(event_ids)}")
@@ -787,7 +761,6 @@ def main():
         formatter_class=argparse.ArgumentDefaultsHelpFormatter
     )
     
-    # Mutually exclusive: single event_id or batch mode
     input_group = parser.add_mutually_exclusive_group(required=True)
     input_group.add_argument(
         'event_id',
@@ -852,16 +825,16 @@ def main():
         if args.features else None
     )
     
-    # Batch mode or single mode
     if args.batch:
         event_ids = parse_batch_input(args.batch, args.output_dir)
         if not event_ids:
             print("Error: No valid event IDs found in batch input")
             sys.exit(1)
-        plot_batch(event_ids, args.output_dir, args.timeseries, args.show,
-                   features=features, pdf=args.pdf, mode=args.mode)
+        results = plot_batch(event_ids, args.output_dir, args.timeseries, args.show,
+                             features=features, pdf=args.pdf, mode=args.mode)
+        if not any(results.values()):
+            sys.exit(1)
     else:
-        # Single event mode
         event_id = args.event_id
         if not event_id:
             parser.error("Either event_id or --batch is required")

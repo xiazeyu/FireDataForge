@@ -5,9 +5,11 @@ CONUS fires use HRRR, Alaskan fires HRRR-Alaska; fires outside both domains
 (:func:`hrrr_domain_for`).
 """
 
-import json
 import logging
 import os
+import time
+import urllib.error
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -23,6 +25,8 @@ from rasterio.enums import Resampling
 from tqdm import tqdm
 
 from firedataforge.constants import CACHE_DIR, HERBIE_CACHE_NAME
+from firedataforge.errors import LayerUnavailable
+from firedataforge.io import _atomic_write_json
 from firedataforge.schemas import DataLayer, ProcessingTask
 
 xr.set_options(use_new_combine_kwarg_defaults=True)
@@ -173,7 +177,6 @@ def clip_hrrr_to_task(
             except Exception:
                 pass
 
-    # Transform coordinates from lat/lon to HRRR native projection
     transformer = Transformer.from_crs("EPSG:4326", crs, always_xy=True)
     xx, yy = transformer.transform(
         hrrr_data.longitude.values, hrrr_data.latitude.values
@@ -191,18 +194,14 @@ def clip_hrrr_to_task(
             f"(max deviation x={x_dev:.2f} m, y={y_dev:.2f} m)"
         )
 
-    # Extract 1D axes from the rectilinear grid
     x_coords = xx[0, :]
     y_coords = yy[:, 0]
 
-    # Assign projected coordinates
     hrrr_data = hrrr_data.assign_coords(x=x_coords, y=y_coords)
     hrrr_data = hrrr_data.rio.write_crs(crs)
 
-    # Define output grid.
     height, width, target_transform = _weather_grid(task_info, target_resolution)
 
-    # Reproject and clip
     hrrr_data = hrrr_data.rio.reproject(
         dst_crs=task_info.crs,
         shape=(height, width),
@@ -241,18 +240,79 @@ def _calculate_rh_from_t_td(t_celsius: np.ndarray, td_celsius: np.ndarray) -> np
     a = 17.625
     b = 243.04  # °C
 
-    # Saturation vapor pressure ratio
-    # RH = 100 * exp((a * Td) / (b + Td)) / exp((a * T) / (b + T))
     rh = 100.0 * np.exp((a * td_celsius) / (b + td_celsius)) / np.exp((a * t_celsius) / (b + t_celsius))
 
-    # Clamp to valid range
     rh = np.clip(rh, 0, 100)
 
     return rh
 
 
-# Attempts per hour before recording a gap (transient network errors only).
+# Attempts per hour before failing the layer. Only a confirmed gap is skipped.
 HRRR_FETCH_ATTEMPTS = 3
+HRRR_RETRY_BACKOFF_S = 0.5
+
+# Herbie sources that keep the whole archive, so their 404 means "no such cycle".
+HRRR_ARCHIVE_SOURCES = ("aws", "google")
+
+
+class _MissingCycle(FileNotFoundError):
+    """Both archive HEAD requests confirmed 404, unlike a missing local file."""
+
+
+def _check_permission(exc: Exception) -> None:
+    if isinstance(exc, PermissionError):
+        raise exc
+    status = getattr(exc, "code", None) or getattr(getattr(exc, "response", None), "status_code", None)
+    if status in (401, 403):
+        raise PermissionError(f"HRRR access denied (HTTP {status}): {exc}") from exc
+
+
+def _raise_if_unreachable(H: Herbie) -> None:
+    """Raise unless the long-term archives answer that they do not have this cycle.
+
+    Herbie's source search swallows every error and reports an HTTP 503 exactly like
+    a 404, which would turn a busy server into a permanent-looking data gap.
+    """
+    for source in HRRR_ARCHIVE_SOURCES:
+        url = (getattr(H, "SOURCES", None) or {}).get(source)
+        if not url:
+            raise ConnectionError(f"No HRRR archive URL for {source}")
+        try:
+            with urllib.request.urlopen(
+                    urllib.request.Request(url, method="HEAD"), timeout=30):
+                pass
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                continue
+            _check_permission(exc)
+            raise ConnectionError(f"{url} answered HTTP {exc.code}") from exc
+        except (OSError, ValueError) as exc:
+            _check_permission(exc)
+            raise ConnectionError(f"Cannot verify {url}: {exc}") from exc
+        raise ConnectionError(f"{url} exists but Herbie could not find it")
+
+
+def _read_grib(H: Herbie, search: str, names: Sequence[str]) -> xr.Dataset:
+    """Read the GRIB subset ``search`` into memory and check it holds ``names``.
+
+    Herbie never replaces a cached subset by itself, so one that does not decode
+    (e.g. cut short by a dropped connection) is downloaded again here.
+    """
+    def read(**kwargs) -> xr.Dataset:
+        ds = H.xarray(search, remove_grib=False, **kwargs)
+        missing = [name for name in names if name not in ds]
+        if missing:
+            raise ValueError(f"GRIB subset {search!r} lacks {missing}")
+        return ds.load()
+
+    try:
+        return read()
+    except Exception as exc:
+        _check_permission(exc)
+        if not H.get_localFilePath(search).exists():
+            raise
+        log.warning(f"Unreadable cached HRRR subset {search!r} ({exc}); downloading it again")
+        return read(overwrite=True)
 
 
 def download_hrrr(
@@ -267,7 +327,6 @@ def download_hrrr(
     """
     log.info(f"Downloading HRRR data for event_id: {task_info.event_id}")
 
-    # GRIB files cache under the fixed ``herbie`` subfolder of the cache root.
     herbie_save_dir = os.path.join(cache_dir, HERBIE_CACHE_NAME)
 
     domain = hrrr_domain_for(_task_lonlat_bounds(task_info))
@@ -276,16 +335,11 @@ def download_hrrr(
             f"{task_info.event_id} lies outside every HRRR domain (CONUS, Alaska)")
     archive_start = domain.archive_start
 
-    # Check if the fire event is within HRRR data availability
     if task_info.t_end < archive_start:
-        log.warning(
-            f"⚠️ Fire event {task_info.event_id} occurred before the {domain.model} "
-            f"archive start date. "
-            f"Event dates: {task_info.t_start.date()} to {task_info.t_end.date()}, "
-            f"{domain.model} archive starts: {archive_start.date()}. "
-            f"Skipping HRRR download - no data available for this period."
+        raise LayerUnavailable(
+            f"Event {task_info.event_id} ended on {task_info.t_end.date()}, "
+            f"before the {domain.model} archive began on {archive_start.date()}"
         )
-        return []  # Return empty list instead of raising error
 
     if task_info.t_start < archive_start:
         log.warning(
@@ -306,7 +360,6 @@ def download_hrrr(
     step = cycle * max(1, -(-delta_hour // cycle))  # delta_hour rounded up to cycles
     rotation = _wind_rotation(task_info, domain)
 
-    # Build list of timestamps to download
     timestamps_iter: list[datetime] = []
     current_time = effective_t_start
     while current_time <= task_info.t_end:
@@ -316,21 +369,18 @@ def download_hrrr(
     if not timestamps_iter:
         raise ValueError("No time range defined.")
 
-    # Track data gaps
     data_gaps: list[dict] = []
 
     def _open_hrrr(ts: datetime) -> Herbie:
         """Open the HRRR analysis (``fxx=0``) valid at ``ts``.
 
         Raises:
+            ConnectionError: If an archive could not be asked; worth retrying.
             FileNotFoundError: If the analysis is absent from every archive
                 (individual HRRR cycles are missing, e.g. ~2% of 2017 hours).
                 Such hours are left out of the series and logged as gaps; the
                 per-layer timestamp vector lets consumers handle the hole.
         """
-        # Herbie's own source search can fail on a dropped connection; let
-        # that propagate so the caller retries. Only a search that completes
-        # without finding a file is treated as a genuine archive gap.
         H = Herbie(
             ts,
             model=domain.model,
@@ -340,86 +390,82 @@ def download_hrrr(
             verbose=False,  # Disable verbose for parallel execution
         )
         if not getattr(H, 'grib', None):
-            raise FileNotFoundError(f"HRRR analysis for {ts} not found in any archive")
+            _raise_if_unreachable(H)
+            raise _MissingCycle(f"HRRR analysis for {ts} not found in any archive")
         return H
 
-    def fetch_single_timestamp(ts: datetime) -> dict | None:
-        """Fetch HRRR data for one hour, retrying transient failures."""
-        last_exc: Optional[Exception] = None
-        for attempt in range(HRRR_FETCH_ATTEMPTS):
-            try:
-                return _fetch_once(ts)
-            except FileNotFoundError as exc:  # nothing to retry
-                last_exc = exc
-                break
-            except Exception as exc:  # transient (network / partial read)
-                last_exc = exc
-                log.debug(f"HRRR fetch {ts} attempt {attempt + 1} failed: {exc}")
-        return {'timestamp': ts, 'r2': None, 'u10': None, 'v10': None,
-                'r2_error': str(last_exc), 'wind_error': str(last_exc),
-                'r2_source': None}
-
-    def _fetch_once(ts: datetime) -> dict:
-        """One attempt at fetching all variables for ``ts``.
-
-        Raises on any error so :func:`fetch_single_timestamp` can decide
-        whether to retry (transient) or give up (file genuinely missing).
-        """
-        H = _open_hrrr(ts)
+    def fetch_single_timestamp(ts: datetime) -> dict:
+        """Fetch HRRR data for one hour, retrying whatever is still missing."""
         result: dict = {
             'timestamp': ts,
             'r2': None, 'u10': None, 'v10': None,
             'r2_error': None, 'wind_error': None,
-            'r2_source': None,  # Track how RH was obtained
+            'r2_source': None,
         }
+        for attempt in range(HRRR_FETCH_ATTEMPTS):
+            if attempt:
+                time.sleep(HRRR_RETRY_BACKOFF_S * 2 ** (attempt - 1))
+            try:
+                H = _open_hrrr(ts)
+            except _MissingCycle as exc:
+                result['r2_error'] = result['wind_error'] = str(exc)
+                return result
+            except Exception as exc:
+                _check_permission(exc)
+                if attempt + 1 == HRRR_FETCH_ATTEMPTS:
+                    raise
+                continue
+            if result['r2'] is None:
+                _fetch_rh(H, result)
+            if result['u10'] is None:
+                _fetch_wind(H, result)
+            if all(result[name] is not None for name in ('r2', 'u10', 'v10')):
+                return result
+        raise ConnectionError(
+            f"HRRR {ts} incomplete after {HRRR_FETCH_ATTEMPTS} attempts: "
+            f"r2: {result['r2_error']}; wind: {result['wind_error']}")
 
-        # Try to get RH directly first
+    def _fetch_rh(H: Herbie, result: dict) -> None:
+        """Fill ``r2`` (or ``r2_error``) in ``result``."""
         try:
-            ds_rh = H.xarray(":RH:2 m", remove_grib=False)
+            ds_rh = _read_grib(H, ":RH:2 m", ["r2"])
             ds_rh = clip_hrrr_to_task(ds_rh, task_info, grid_crs=domain.crs)
             result['r2'] = ds_rh.r2.values
             result['r2_source'] = 'direct'
         except Exception as e_rh_direct:
-            # Fallback: Calculate RH from temperature and dewpoint
-            # This is needed for older HRRR data where RH:2m is not available
+            _check_permission(e_rh_direct)
+            # Older HRRR cycles omit RH:2m; compute via Magnus formula from 2 m T/DPT (K -> C).
             try:
-                # Get 2m temperature (in Kelvin)
-                ds_t2m = H.xarray(":TMP:2 m", remove_grib=False)
+                ds_t2m = _read_grib(H, ":TMP:2 m", ["t2m"])
                 ds_t2m = clip_hrrr_to_task(ds_t2m, task_info, grid_crs=domain.crs)
                 t2m_kelvin = ds_t2m.t2m.values
 
-                # Get 2m dewpoint temperature (in Kelvin)
-                ds_dpt = H.xarray(":DPT:2 m", remove_grib=False)
+                ds_dpt = _read_grib(H, ":DPT:2 m", ["d2m"])
                 ds_dpt = clip_hrrr_to_task(ds_dpt, task_info, grid_crs=domain.crs)
                 dpt_kelvin = ds_dpt.d2m.values
 
-                # Convert Kelvin to Celsius
                 t2m_celsius = t2m_kelvin - 273.15
                 dpt_celsius = dpt_kelvin - 273.15
 
-                # Calculate RH using Magnus formula
                 result['r2'] = _calculate_rh_from_t_td(t2m_celsius, dpt_celsius)
                 result['r2_source'] = 'calculated_from_t_dpt'
-                log.debug(f"Calculated RH from T/DPT for {ts}")
+                log.debug(f"Calculated RH from T/DPT for {result['timestamp']}")
 
             except Exception as e_rh_calc:
+                _check_permission(e_rh_calc)
                 result['r2_error'] = f"Direct: {e_rh_direct}; Calculated: {e_rh_calc}"
 
+    def _fetch_wind(H: Herbie, result: dict) -> None:
+        """Fill ``u10`` and ``v10`` (or ``wind_error``) in ``result``."""
         try:
-            ds_wind = H.xarray(":(?:UGRD|VGRD):10 m", remove_grib=False)
+            ds_wind = _read_grib(H, ":(?:UGRD|VGRD):10 m", ["u10", "v10"])
             ds_wind = clip_hrrr_to_task(ds_wind, task_info, grid_crs=domain.crs)
             result['u10'], result['v10'] = _rotate_wind(
                 ds_wind.u10.values, ds_wind.v10.values, rotation)
         except Exception as e_wind:
+            _check_permission(e_wind)
             result['wind_error'] = str(e_wind)
 
-        if result['r2'] is None and result['u10'] is None:
-            # Neither variable decoded: let the caller retry this cycle.
-            raise RuntimeError(
-                f"r2: {result['r2_error']}; wind: {result['wind_error']}")
-        return result
-
-    # Parallel download with progress bar
     results: list[dict] = []
 
     log.info(f"Downloading {len(timestamps_iter)} HRRR timestamps (batch size: {batch_size})...")
@@ -429,15 +475,16 @@ def download_hrrr(
 
         with tqdm(total=len(timestamps_iter), desc="HRRR Download") as pbar:
             for future in as_completed(futures):
-                result = future.result()
-                if result is not None:
-                    results.append(result)
+                try:
+                    results.append(future.result())
+                except Exception:
+                    for pending in futures:
+                        pending.cancel()
+                    raise
                 pbar.update(1)
 
-    # Sort results by timestamp to maintain chronological order
     results.sort(key=lambda x: x['timestamp'])
 
-    # Identify and log data gaps
     r2_sources = {'direct': 0, 'calculated_from_t_dpt': 0}
     for r in results:
         ts = r['timestamp']
@@ -449,7 +496,6 @@ def download_hrrr(
             gap_info['r2_error'] = r.get('r2_error', 'Unknown error')
             has_gap = True
         else:
-            # Track source of RH data
             source = r.get('r2_source', 'unknown')
             if source in r2_sources:
                 r2_sources[source] += 1
@@ -464,19 +510,16 @@ def download_hrrr(
             data_gaps.append(gap_info)
             log.warning(f"📊 DATA GAP at {ts}: missing {', '.join(gap_info['missing'])}")
 
-    # Log RH source statistics
     if r2_sources['calculated_from_t_dpt'] > 0:
         log.info(f"📊 RH Data Sources: {r2_sources['direct']} direct, "
                  f"{r2_sources['calculated_from_t_dpt']} calculated from T/DPT")
 
-    # Filter results with at least some data
     valid_results = [r for r in results if r['r2'] is not None or r['u10'] is not None]
 
     if not valid_results:
         raise ValueError("No HRRR data downloaded.")
 
-    # Build output data structures with per-variable timestamps
-    # Each variable gets its own timestamps list to handle partial data gaps
+    # Per-variable timestamps so partial gaps in one variable do not drop others.
     data_buffer: dict[str, dict] = {
         'r2': {
             'data': [r['r2'] for r in valid_results if r['r2'] is not None],
@@ -503,7 +546,7 @@ def download_hrrr(
 
     payload = []
     for var_name, var_info in data_buffer.items():
-        if var_info['data']:  # Only add if there's data
+        if var_info['data']:
             note = {'data_gaps': data_gaps} if data_gaps else {}
             note['grid'] = _weather_grid_note(task_info, var_info['data'][0].shape)
             note['hrrr_model'] = domain.model
@@ -554,7 +597,6 @@ def write_data_gap_log(
         'gaps': data_gaps,
     }
 
-    with open(log_path, 'w') as f:
-        json.dump(gap_log, f, indent=2)
+    _atomic_write_json(log_path, gap_log)
 
     log.info(f"Data gap log written to {log_path}")

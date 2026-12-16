@@ -16,6 +16,7 @@ import argparse
 import csv
 import os
 import sys
+from functools import partial
 
 # Allow running as `python validation/run_validation.py` from the repo root.
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -30,7 +31,6 @@ def _event_ids(args) -> list[str]:
             ids += [ln.strip() for ln in fh if ln.strip() and not ln.startswith("#")]
     elif args.events:
         ids += [e.strip() for e in args.events.split(",") if e.strip()]
-    # De-duplicate, preserve order.
     seen, out = set(), []
     for e in ids:
         if e not in seen:
@@ -47,12 +47,18 @@ def main() -> None:
     parser.add_argument("--events", help="File of event IDs or a comma-separated list")
     parser.add_argument("--output-dir", default="output",
                         help="Directory containing <event_id>/ output folders")
+    parser.add_argument("--cache-dir",
+                        help="Pipeline cache the events were built with (default: the pipeline's own)")
     args = parser.parse_args()
 
     event_ids = _event_ids(args)
     if not event_ids:
         parser.error("provide event IDs positionally or via --events")
 
+    all_metrics = {
+        **metrics.ALL_METRICS,
+        "frp_conservation": partial(metrics.frp_conservation, cache_dir=args.cache_dir),
+    }
     rows: list[dict] = []
     for event_id in event_ids:
         event_dir = os.path.join(args.output_dir, event_id)
@@ -60,10 +66,10 @@ def main() -> None:
             print(f"[skip] {event_id}: no output directory at {event_dir}")
             continue
         row: dict = {"event_id": event_id}
-        for name, fn in metrics.ALL_METRICS.items():
+        for name, fn in all_metrics.items():
             try:
                 result = fn(event_dir)
-            except Exception as exc:  # keep the batch going
+            except Exception as exc:
                 result = {"error": repr(exc)}
             for k, v in result.items():
                 row[f"{name}.{k}"] = v

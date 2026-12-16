@@ -21,48 +21,61 @@ from matplotlib.patches import Patch
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 import firedataforge as fdf
+from firedataforge.io import current_files, event_read_lock
 
 # Any processed event under output/ works -- pass one on the command line to override.
 EVENT = sys.argv[1] if len(sys.argv) > 1 else "output/CA3432611848120191010"
-STEPS = 100  # how many time steps to simulate
+STEPS = 100
 print("event:", EVENT)
 
 
 # %% Load the harmonized layers: terrain, fuel, wind, and an ignition source.
 # They're already on one common grid, so they stack with no reprojection on our part.
+
+
 def layer(name):
-    """First frame of one layer as a float array (or None if not produced)."""
-    path = fdf.resolve_path(os.path.join(EVENT, f"{name}{fdf.DATA_EXT}"))
-    return np.asarray(fdf.load_numpy(path).data[0], float) if os.path.exists(path) else None
+    """First frame of one layer as a float array (or None if not produced, failed or stale)."""
+    path = os.path.join(EVENT, f"{name}{fdf.DATA_EXT}")
+    if not os.path.exists(path) or (CURRENT is not None and os.path.basename(path) not in CURRENT):
+        return None
+    return np.asarray(fdf.load_numpy(path).data[0], float)
 
 
-elevation = layer("elevation")
-if elevation is not None:
-    H, W = elevation.shape
-else:
-    coords_path = fdf.resolve_path(os.path.join(EVENT, f"coordinates{fdf.DATA_EXT}"))
-    if not os.path.exists(coords_path):
-        raise SystemExit(
-            f"Event directory {EVENT!r} has neither elevation nor coordinates layers "
-            "(it may have been excluded or not generated yet)."
-        )
-    georef = fdf.load_numpy(coords_path).georeference
-    if georef is None:
-        raise SystemExit(f"Event directory {EVENT!r} coordinates layer has no georeference.")
-    H, W = georef.shape
-    print("Note: elevation.npz absent (e.g. Earth Engine not configured); using flat terrain.")
-    elevation = np.zeros((H, W), dtype=float)
+def mean_or_zero(field):
+    """Mean of the finite cells (0.0 when the layer is missing or all NaN)."""
+    finite = field[np.isfinite(field)] if field is not None else np.empty(0)
+    return float(finite.mean()) if finite.size else 0.0
+
+
+with event_read_lock(EVENT):
+    CURRENT = current_files(EVENT)
+    canopy = layer("canopy_cover")
+    u, v = layer("u10"), layer("v10")
+    ignition = layer("burn_perimeter")
+    elevation = layer("elevation")
+    if elevation is not None:
+        H, W = elevation.shape
+    else:
+        coords_path = os.path.join(EVENT, f"coordinates{fdf.DATA_EXT}")
+        if not os.path.exists(coords_path):
+            raise SystemExit(
+                f"Event directory {EVENT!r} has neither elevation nor coordinates layers "
+                "(it may have been excluded or not generated yet)."
+            )
+        georef = fdf.load_numpy(coords_path).georeference
+        if georef is None:
+            raise SystemExit(f"Event directory {EVENT!r} coordinates layer has no georeference.")
+        H, W = georef.shape
+        print("Note: no current elevation layer (e.g. Earth Engine not configured); using flat terrain.")
+        elevation = np.zeros((H, W), dtype=float)
 
 # Fuel: canopy cover (%) -> 0..1, with a floor so sparse ground still carries fire.
-canopy = layer("canopy_cover")
 fuel = np.clip(canopy / 100.0, 0, 1) if canopy is not None else np.full((H, W), 0.5)
 flammability = 0.4 + 0.6 * fuel
 
 # Wind: collapse the 10 m u/v fields to one mean vector in (row, col) image space.
 # +u blows east (+col); +v blows north, which is -row in a top-down raster.
-u, v = layer("u10"), layer("v10")
-wind = np.array([-np.nanmean(v) if v is not None else 0.0,
-                 np.nanmean(u) if u is not None else 0.0])
+wind = np.array([-mean_or_zero(v), mean_or_zero(u)])
 wind = wind / (np.hypot(*wind) + 1e-9)
 
 # Terrain: fire runs faster uphill, so precompute the elevation gradient.
@@ -80,7 +93,6 @@ NEIGHBORS = [(dy, dx) for dy in (-1, 0, 1) for dx in (-1, 0, 1) if (dy, dx) != (
 
 state = np.zeros((H, W), np.uint8)
 life = np.zeros((H, W), int)
-ignition = layer("burn_perimeter")  # first observed perimeter = where the fire started
 if ignition is not None:
     seed = ignition > 0
 else:
@@ -108,7 +120,7 @@ for _ in range(STEPS):
         prob = np.maximum(prob, from_burning * BASE * flammability * wind_push * slope_push)
     ignite = (state == 0) & (rng.random((H, W)) < prob)
     life[burning] -= 1
-    state[(state == 1) & (life <= 0)] = 2  # burnt out
+    state[(state == 1) & (life <= 0)] = 2
     state[ignite] = 1
     life[ignite] = BURN_TIME
     frames.append(state.copy())

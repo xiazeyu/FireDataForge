@@ -12,6 +12,8 @@ python validation/run_validation.py --events events.txt --output-dir output
 python validation/run_validation.py CA3432611848120191010 CO4020310623920201014
 ```
 
+Events built with a custom pipeline `--cache_dir` need the same directory here (`--cache-dir`), so that `frp_conservation` reads the same fire points.
+
 ## Metrics
 
 Each event produces one CSV row with `<metric>.<field>` columns:
@@ -20,12 +22,12 @@ Each event produces one CSV row with `<metric>.<field>` columns:
 | ------ | -------------- |
 | `reprojection` | Round-trip pixel-center error (`target CRS -> EPSG:4326 -> target CRS`, meters). |
 | `frp_conservation` | Unmasked re-splat of VIIRS fire points (FIRMS averaged over satellites) vs. summed point FRP (`rel_error`, edge clipping loss) and independent in-grid Gaussian mass (`rel_error_vs_expected`, the real conservation check, expected `~0`). |
-| `categorical_landcover` | Overall accuracy of `landcover` vs. majority-aggregated native ESA WorldCover (10 m). |
+| `categorical_landcover` | Overall accuracy of `landcover` vs. majority-aggregated native ESA WorldCover (10 m), with the compared pixel count (`n`) and grid share (`coverage`). |
 | `categorical_wui` | Overall accuracy of `wui` vs. majority-aggregated native GlobalWUI (10 m). |
 | `continuous_elevation` | RMSE / MAE of `elevation` vs. mean-aggregated native 3DEP DEM. |
-| `registration_elevation` | Sub-pixel alignment offset (px / m) between `elevation` and mean-aggregated native 3DEP via phase correlation. |
+| `registration_elevation` | Sub-pixel alignment offset in meters (`shift_x_m`, `shift_y_m`, `shift_m`) between `elevation` and mean-aggregated native 3DEP via phase correlation. |
 
-Native references are aggregated independently (majority for categorical, mean for continuous) by re-fetching from Earth Engine (`landcover`, `elevation`, tiled for large events) or re-reading local GlobalWUI tiles (`wui`). Unavailable backends return `{}` without blocking other metrics.
+Native references are aggregated independently (majority for categorical, mean for continuous) by re-fetching from Earth Engine (`landcover`, `elevation`, tiled for large events) or re-reading local GlobalWUI tiles (`wui`). Unavailable backends return `{}`, as do layers that `task_summary.json` lists as failed or stale, without blocking other metrics.
 
 Building height is omitted because it is rasterized directly from vector footprints (no independent native raster exists). Temporal alignment is omitted because the per-source datetime cursor enforces `timestamp <= t` by construction.
 

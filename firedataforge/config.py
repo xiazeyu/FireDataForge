@@ -5,6 +5,7 @@ import logging
 import os
 import subprocess
 import sys
+import tempfile
 import urllib.error
 import urllib.request
 from collections.abc import Sequence
@@ -31,18 +32,14 @@ GEE_FEATURES = [
 ]
 FIRMS_FEATURES = ["frp_daytime", "frp_nighttime"]
 FEDS_FEATURES = ["burn_perimeter", "fireline", "fireline_max_frp"]
-# Features that need no credentials at all (shown for reassurance).
 FREE_FEATURES = [
     "canopy_bulk_density", "canopy_cover", "wui", "recent_burn", "r2", "u10", "v10",
 ]
 
-# Name/acreage lookup chain chosen in step [5/5], persisted in ``.env`` as a
-# comma-separated list of source keys in priority order.
+# Comma-separated metadata source priority persisted in ``.env``.
 METADATA_PRIORITY_VAR = "FIREDATAFORGE_METADATA_PRIORITY"
 METADATA_SOURCES = ("feds", "mtbs", "live")
-# The live mtbs.gov lookup stages nothing and is always available, so it is the
-# forced fallback: the wizard locks it on and :func:`metadata_priority` re-appends
-# it if a hand-edited ``.env`` leaves it out.
+# Live mtbs.gov needs no staging and is always appended as the mandatory fallback.
 METADATA_FALLBACK = "live"
 
 
@@ -57,7 +54,6 @@ def metadata_priority() -> list[str]:
         key for key in (p.strip().lower() for p in raw.split(","))
         if key in METADATA_SOURCES
     ]
-    # De-duplicate while keeping the first occurrence of each source.
     order = list(dict.fromkeys(order))
     if not order:
         return list(METADATA_SOURCES)
@@ -86,12 +82,12 @@ def ensure_ca_bundle() -> None:
     environment so child processes (notably ``earthengine authenticate``) inherit it.
     """
     if os.environ.get("SSL_CERT_FILE") or os.environ.get("SSL_CERT_DIR"):
-        return  # respect an explicit user choice
+        return
     import ssl
 
     default_cafile = ssl.get_default_verify_paths().cafile
     if default_cafile and os.path.exists(default_cafile):
-        return  # the system store already works
+        return
     try:
         import certifi
     except ImportError:
@@ -104,8 +100,12 @@ def ensure_ca_bundle() -> None:
 
 
 def set_env_var(key: str, value: str, path: Optional[str] = None) -> None:
-    """Upsert ``key=value`` into the ``.env`` file and the live environment."""
+    """Upsert ``key=value`` into the ``.env`` file and the live environment.
+
+    The file holds secrets: it is replaced in one step and readable by its owner only.
+    """
     resolved = path if path is not None else _default_env_path(for_write=True)
+    resolved = os.path.realpath(resolved)  # keep a symlinked .env a symlink
     lines: list[str] = []
     if os.path.exists(resolved):
         with open(resolved, "r", encoding="utf-8") as f:
@@ -127,9 +127,16 @@ def set_env_var(key: str, value: str, path: Optional[str] = None) -> None:
     if not found:
         out.append(f"{key}={value}")
 
-    os.makedirs(os.path.dirname(os.path.abspath(resolved)) or ".", exist_ok=True)
-    with open(resolved, "w", encoding="utf-8") as f:
-        f.write("\n".join(out).rstrip("\n") + "\n")
+    parent = os.path.dirname(resolved)
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=parent, prefix=".env.", suffix=".part")  # mode 0600
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write("\n".join(out).rstrip("\n") + "\n")
+        os.replace(tmp, resolved)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
     os.environ[key] = value
 
 
@@ -246,10 +253,10 @@ def _confirm(message: str, default: bool = True) -> bool:
     return _select_one(message, [("Yes", []), ("No", [])], default=0 if default else 1) == 0
 
 
-def gee_ready(project: Optional[str] = None) -> bool:
+def gee_ready(project: Optional[str] = None, *, raise_on_error: bool = False) -> bool:
     """Return True if Earth Engine can initialize and answer a trivial query now."""
     import ee  # imported lazily so this module stays light for metadata-only use
-    project = project or os.environ.get("EARTHENGINE_PROJECT")
+    project = project or (os.environ.get("EARTHENGINE_PROJECT") or "").strip()
     try:
         if project:
             ee.Initialize(project=project)
@@ -258,6 +265,8 @@ def gee_ready(project: Optional[str] = None) -> bool:
         ee.Number(1).getInfo()
         return True
     except Exception:
+        if raise_on_error:
+            raise
         return False
 
 
@@ -265,14 +274,14 @@ def firms_key_valid(map_key: str) -> Optional[bool]:
     """Best-effort online check of a FIRMS MAP_KEY.
 
     Returns True/False when it could be determined, or None if the check itself
-    failed (e.g. no network) so the caller can treat it as "unknown".
+    failed (no network, server error) so the caller can treat it as "unknown".
     """
     url = f"https://firms.modaps.eosdis.nasa.gov/mapserver/mapkey_status/?MAP_KEY={map_key}"
     try:
         with urllib.request.urlopen(url, timeout=30) as resp:
             body = resp.read().decode("utf-8", "replace").lower()
-    except urllib.error.HTTPError:
-        return False
+    except urllib.error.HTTPError as exc:
+        return False if exc.code in (400, 401, 403) else None
     except Exception:
         return None
     if "invalid" in body or "error" in body:
@@ -451,8 +460,7 @@ def _setup_feds() -> None:
               "when convenient; until then fires stream on demand.")
     else:
         print(f"      --  On-the-fly: fires stream into {FEDS_CACHE_DIR}/ as needed.")
-    # Nothing staged locally (or the full download failed): offer the tiny example
-    # bundle so the demos/benchmark/validation can run without any large download.
+    # Offer the 8-fire example bundle so demos/validation can run without a full download.
     from firedataforge.examples import examples_record_configured, fetch_examples
     if examples_record_configured() and _confirm(
             "Also download the 8 example fires now (~22 MB, lets the demos run)?"):
@@ -497,17 +505,11 @@ def _setup_globalwui() -> None:
 
 
 def _setup_fire_metadata(path: str) -> None:
-    """Let the user choose which sources supply the fire NAME + acreage, and in
-    what order.
+    """Prompt for fire NAME/acreage metadata sources and persist priority order.
 
-    The GeoPackage of step [3/5] already supplies each fire's geometry, active-fire
-    window, and bounds; only the human-readable name + acreage are missing, and the
-    three sources trade off accuracy, recency, and reliability differently. This is
-    a multi-select: every ticked source is staged, and the *display order of the
-    ticked boxes* becomes the runtime lookup order, persisted as
-    ``FIREDATAFORGE_METADATA_PRIORITY`` and honoured by :func:`get_fire_info`.
-    On-the-fly mtbs.gov is locked on as the last-resort fallback (it stages
-    nothing), so the chain can never end up empty.
+    Every ticked source is staged and their top-to-bottom order is saved to
+    ``FIREDATAFORGE_METADATA_PRIORITY`` (honoured by :func:`get_fire_info`),
+    with live ``mtbs.gov`` locked on as the mandatory fallback.
     """
     print("\n[5/5] Fire name & acreage  (event metadata only -- geometry/window/")
     print("      bounds already come from the FEDS GeoPackage)")
@@ -600,5 +602,8 @@ def ensure_setup(interactive: Optional[bool] = None, path: Optional[str] = None)
 
 def _firms_map_key() -> Optional[str]:
     """Return the NASA FIRMS MAP_KEY from the environment, if configured."""
-    key = os.environ.get("FIRMS_MAP_KEY") or os.environ.get("MAP_KEY")
-    return key.strip() if key else None
+    for var in ("FIRMS_MAP_KEY", "MAP_KEY"):
+        key = os.environ.get(var, "").strip()
+        if key:
+            return key
+    return None

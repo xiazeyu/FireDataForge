@@ -21,6 +21,7 @@ class FireEvent:
     bounds: tuple[float, float, float, float]
     crs: str = "EPSG:4326"
     aoi_wkt: Optional[str] = None
+    t_end_estimated: bool = False  # t_end is a guessed window, not an observation
 
 
 @dataclass

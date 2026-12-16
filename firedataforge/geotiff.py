@@ -4,13 +4,13 @@ Each frame becomes one band (timestamp in band description). GeoTIFF carries pix
 CRS, and transform; ``.npz`` remains canonical for full ``DataLayer`` metadata.
 """
 
-import json
 import logging
 import os
 from typing import Any, Optional
 
 import numpy as np
 
+from firedataforge.io import event_reader
 from firedataforge.schemas import DataLayer, ProcessingTask
 
 log = logging.getLogger(__name__)
@@ -36,9 +36,9 @@ def _to_band_stack(frames: list[Any]) -> Optional[tuple[np.ndarray, list[str]]]:
         return None
     shape = frames[0].shape
 
-    if len(shape) == 2:  # (H, W) per frame -> one band each
+    if len(shape) == 2:
         return np.stack(frames), [f"frame {i}" for i in range(len(frames))]
-    if len(shape) == 3 and shape[2] in (3, 4):  # (H, W, C) -> C bands each
+    if len(shape) == 3 and shape[2] in (3, 4):
         channels = "RGBA"[:shape[2]]
         stack = np.concatenate([np.moveaxis(f, 2, 0) for f in frames])
         labels = [f"frame {i} {channels[c]}"
@@ -120,6 +120,7 @@ def export_layer(
     return path
 
 
+@event_reader
 def export_event_dir(event_dir: str, output_dir: Optional[str] = None) -> int:
     """Convert every layer in one event directory to GeoTIFF.
 
@@ -131,22 +132,14 @@ def export_event_dir(event_dir: str, output_dir: Optional[str] = None) -> int:
     Returns:
         Number of layers converted.
     """
-    from firedataforge.io import layer_files, load_numpy
+    from firedataforge.io import current_files, layer_files, load_numpy
 
     if output_dir is None:
         output_dir = os.path.dirname(os.path.normpath(event_dir)) or "."
 
+    current = current_files(event_dir)
     info = load_numpy(os.path.join(event_dir, "task_info.npz"))
     task_info = ProcessingTask(**info.data[0])
-
-    current = None
-    try:
-        with open(os.path.join(event_dir, "task_summary.json")) as fh:
-            entries = json.load(fh)["layers"]
-        current = {name for entry in entries.values() if entry.get("status") == "ok"
-                   for name in entry.get("files", [])}
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        pass  # Legacy directories may lack a usable summary.
 
     count = 0
     for path in layer_files(event_dir):
@@ -169,12 +162,10 @@ def export_tree(root: str, output_dir: Optional[str] = None) -> dict[str, int]:
             layout (each event's GeoTIFFs land beside its ``.npz`` files).
 
     Returns:
-        Mapping of event id to the number of layers converted.
+        Mapping of event id to the number of layers converted (0 if it failed).
     """
-    from firedataforge.io import resolve_path
-
     def is_event_dir(path: str) -> bool:
-        return os.path.exists(resolve_path(os.path.join(path, "task_info.npz")))
+        return os.path.exists(os.path.join(path, "task_info.npz"))
 
     root = os.path.normpath(root)
     if is_event_dir(root):
@@ -191,7 +182,7 @@ def export_tree(root: str, output_dir: Optional[str] = None) -> dict[str, int]:
         event_id = os.path.basename(event_dir)
         try:
             results[event_id] = export_event_dir(event_dir, output_dir)
-        except Exception as exc:  # keep the batch going
+        except Exception as exc:
             log.error(f"[{event_id}] GeoTIFF conversion failed: {exc!r}")
             results[event_id] = 0
     return results

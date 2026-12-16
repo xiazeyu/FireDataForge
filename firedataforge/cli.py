@@ -67,11 +67,6 @@ def main() -> None:
                         help="Root directory for all on-the-fly downloads "
                              "(HRRR, FIRMS, FEDS, firepix, WUI, fire list); each "
                              "caches under its own fixed subfolder of this root")
-    parser.add_argument("--convert-legacy", dest="convert_legacy", type=str,
-                        default=None, metavar="DIR",
-                        help="Rewrite FireDataForge 0.1's pickled .npy layers "
-                             "under DIR as .npz (recursive; accepts one event "
-                             "dir or a whole output tree), then exit")
     parser.add_argument("--verbose", "-v", action="store_true",
                         help="Verbose (DEBUG) logging")
     parser.add_argument("--only", type=str, default=None,
@@ -85,15 +80,7 @@ def main() -> None:
         format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     )
 
-    # Stand-alone maintenance commands.
     load_env()
-    if args.convert_legacy:
-        from firedataforge.io import convert_legacy_dir
-        n = convert_legacy_dir(args.convert_legacy)
-        log.info(f"Converted {n} legacy .npy layer(s) under "
-                 f"{args.convert_legacy} to .npz "
-                 f"(originals left in place; delete them once verified)")
-        return
     if args.setup:
         run_setup_wizard()
         return
@@ -131,8 +118,7 @@ def main() -> None:
     if args.interpolation < 0:
         parser.error(f"--interpolation must be non-negative, got {args.interpolation}")
 
-    # Fail fast on an unusable target CRS, before any network resolution: the
-    # grid is built in metres, so a geographic or non-metric CRS cannot work.
+    # Fail fast on non-metric/geographic CRS before any network resolution.
     if args.crs is not None:
         try:
             validate_projected_crs(args.crs)
@@ -140,7 +126,8 @@ def main() -> None:
             parser.error(str(exc))
 
     only_features = (
-        [f.strip() for f in args.only.split(",") if f.strip()] if args.only else None
+        [f.strip() for f in args.only.split(",") if f.strip()]
+        if args.only is not None else None
     )
     # Validate --only against the known layer names (+ the landfire/hrrr aliases)
     # so a typo fails loudly instead of silently producing an empty output dir.

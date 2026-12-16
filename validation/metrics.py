@@ -18,6 +18,7 @@ numbers:
 
 from __future__ import annotations
 
+import logging
 import os
 from functools import partial
 from typing import Optional
@@ -26,13 +27,20 @@ import numpy as np
 from pyproj import Transformer
 
 import firedataforge as fdf
+from firedataforge.io import NON_RASTER_LAYERS, current_files, event_reader
 from firedataforge.schemas import DataLayer
+
+log = logging.getLogger(__name__)
 
 
 def _load(event_dir: str, name: str) -> Optional[DataLayer]:
-    """Load ``<event_dir>/<name>.npz`` as a DataLayer, or None if absent."""
-    path = fdf.resolve_path(os.path.join(event_dir, f"{name}{fdf.DATA_EXT}"))
-    return fdf.load_numpy(path) if os.path.exists(path) else None
+    """Load layer ``name`` as a DataLayer, or None if absent or not current (failed/stale)."""
+    current = None if name in NON_RASTER_LAYERS else current_files(event_dir)
+    filename = name + fdf.DATA_EXT
+    path = os.path.join(event_dir, filename)
+    if os.path.exists(path) and (current is None or filename in current):
+        return fdf.load_numpy(path)
+    return None
 
 
 def _task_from_event(event_dir: str):
@@ -79,14 +87,13 @@ def _native_reference(layer: str, georef, reducer: str, layer_obj: Optional[Data
     try:
         import ee
         import geemap
-        from firedataforge.sources.gee import (
-            GEEProjectNotConfiguredError, _ensure_ee_initialized,
-        )
+        from firedataforge.sources.gee import _ensure_ee_initialized
     except ImportError:
         return None
     try:
         _ensure_ee_initialized()
-    except GEEProjectNotConfiguredError:
+    except Exception as exc:  # no project, no credentials, or Earth Engine unreachable
+        log.warning(f"No native reference for '{layer}': Earth Engine unavailable ({exc})")
         return None
 
     band, default_collections = _NATIVE_SOURCES[layer]
@@ -148,31 +155,20 @@ def _wui_native_reference(georef):
         from rasterio.transform import from_origin
         from firedataforge.sources.wui import (
             DEFAULT_GLOBALWUI_DIR, GLOBALWUI_CACHE_DIR,
-            _get_equi7_tiles_for_bounds, _stream_globalwui_tile,
+            _get_equi7_tiles_for_bounds, _load_tile,
         )
     except ImportError:
         return None
 
     datasets = []
     for tile_id in _get_equi7_tiles_for_bounds(georef.bounds, georef.crs):
-        # Prefer the user archive (datasets/), then the software cache (cache/).
-        archive_path = os.path.join(DEFAULT_GLOBALWUI_DIR, tile_id, "WUI.tif")
-        cache_path = os.path.join(GLOBALWUI_CACHE_DIR, tile_id, "WUI.tif")
-        if os.path.exists(archive_path):
-            path = archive_path
-        elif os.path.exists(cache_path):
-            path = cache_path
-        else:
-            path = cache_path
-            try:
-                if not _stream_globalwui_tile(tile_id, path):
-                    continue
-            except Exception:
-                continue
         try:
-            datasets.append(rioxarray.open_rasterio(path))
-        except Exception:
+            tile = _load_tile(tile_id, DEFAULT_GLOBALWUI_DIR, GLOBALWUI_CACHE_DIR)
+        except Exception as exc:
+            log.warning(f"No native reference from Global WUI tile {tile_id}: {exc}")
             continue
+        if tile is not None:
+            datasets.append(tile)
     if not datasets:
         return None
 
@@ -197,6 +193,7 @@ def _wui_native_reference(georef):
     return np.around(ref).astype(np.int16)
 
 
+@event_reader
 def reprojection_roundtrip_error(event_dir: str) -> dict:
     """Round-trip reprojection error of the output grid, in meters.
 
@@ -264,8 +261,25 @@ def _expected_ingrid_splat(x: np.ndarray, y: np.ndarray, values: np.ndarray,
     return raster
 
 
-def frp_conservation(event_dir: str) -> dict:
-    """Verify unmasked Gaussian-splat FRP conservation against raw sum (``rel_error``) and independent in-grid mass (``rel_error_vs_expected``)."""
+def _used_firepix(event_dir: str, year: int) -> bool:
+    """Whether the event's FRP came from the firepix archive rather than NASA FIRMS."""
+    for name in ("frp_daytime", "frp_nighttime"):
+        layer = _load(event_dir, name)
+        kind = (layer.note or {}).get("frp_source_kind") if layer is not None else None
+        if kind:
+            return kind == "firepix"
+    # No FRP layer says so (none was produced, or by an early release): firepix is used
+    # for pre-2025 fires with a FEDS perimeter.
+    return year < 2025 and os.path.exists(
+        os.path.join(event_dir, f"burn_perimeter{fdf.DATA_EXT}"))
+
+
+@event_reader
+def frp_conservation(event_dir: str, cache_dir: Optional[str] = None) -> dict:
+    """Verify unmasked Gaussian-splat FRP conservation against raw sum (``rel_error``) and independent in-grid mass (``rel_error_vs_expected``).
+
+    ``cache_dir`` is the pipeline cache to read fire points from (default: the package's).
+    """
     task = _task_from_event(event_dir)
     if task is None:
         return {}
@@ -276,13 +290,10 @@ def frp_conservation(event_dir: str) -> dict:
         )
     except ImportError:
         return {}
-    # Mirror the pipeline's source selection: with a FEDS perimeter, pre-2025 fires
-    # use the bundled firepix archive; otherwise NASA FIRMS.
-    has_perim = os.path.exists(
-        fdf.resolve_path(os.path.join(event_dir, f"burn_perimeter{fdf.DATA_EXT}")))
+    cache = {} if cache_dir is None else {"cache_dir": cache_dir}
     try:
-        df = (_load_firepix_data(task) if has_perim and task.year < 2025
-              else _load_firms_data(task))
+        df = (_load_firepix_data(task, **cache) if _used_firepix(event_dir, task.year)
+              else _load_firms_data(task, **cache))
     except Exception:
         return {}
     if df is None or df.empty:
@@ -319,6 +330,7 @@ def frp_conservation(event_dir: str) -> dict:
     }
 
 
+@event_reader
 def categorical_agreement(event_dir: str, layer: str = "landcover") -> dict:
     """Overall accuracy between a pipeline categorical layer and a native reference.
 
@@ -333,8 +345,8 @@ def categorical_agreement(event_dir: str, layer: str = "landcover") -> dict:
     deflates the score on homogeneous fire-region grids in a way unrelated to resampling
     fidelity, whereas overall accuracy is exactly the disagreement probability we want.
 
-    Returns ``{"overall_accuracy", "n"}`` or ``{}`` when no reference is
-    available (e.g. Earth Engine unconfigured, or no grid georeference).
+    Returns ``{"overall_accuracy", "n", "coverage"}`` (``coverage``: share of the grid
+    that was compared) or ``{}`` when no reference is available (e.g. Earth Engine unconfigured, or no grid georeference).
     """
     out = _load(event_dir, layer)
     coords = _load(event_dir, "coordinates")
@@ -342,7 +354,7 @@ def categorical_agreement(event_dir: str, layer: str = "landcover") -> dict:
         return {}
     ref = _native_reference(layer, coords.georeference, "mode", layer_obj=out)
     if ref is None:
-        return {}  # no native reference available
+        return {}
     a = np.asarray(out.data[0]).ravel()
     b = np.asarray(ref).ravel()
     valid_codes = _VALID_CATEGORIES.get(layer)
@@ -353,7 +365,6 @@ def categorical_agreement(event_dir: str, layer: str = "landcover") -> dict:
     n_valid = int(valid.sum())
     if n_valid == 0:
         return {}
-    # Overall accuracy over pixels valid in both pipeline output and reference.
     return {
         "overall_accuracy": float(np.mean(a[valid] == b[valid])),
         "n": n_valid,
@@ -361,6 +372,7 @@ def categorical_agreement(event_dir: str, layer: str = "landcover") -> dict:
     }
 
 
+@event_reader
 def continuous_rmse(event_dir: str, layer: str = "elevation") -> dict:
     """RMSE/MAE of a continuous layer vs. a native reference aggregated to the grid.
 
@@ -368,7 +380,8 @@ def continuous_rmse(event_dir: str, layer: str = "elevation") -> dict:
     against the native 3DEP DEM mean-aggregated to the target resolution; the
     residual reflects how much sub-pixel terrain variance the resampling discards.
 
-    Returns ``{"rmse", "mae", "n"}`` or ``{}`` when no reference is available
+    Returns ``{"rmse", "mae", "n", "coverage"}`` (``coverage``: share of the grid
+    that was compared) or ``{}`` when no reference is available
     (e.g. Earth Engine unconfigured, or no grid georeference).
     """
     out = _load(event_dir, layer)
@@ -429,6 +442,7 @@ def _phase_cross_shift(a, b):
     return sr - h if sr > h / 2 else sr, sc - w if sc > w / 2 else sc
 
 
+@event_reader
 def registration_shift(event_dir: str, layer: str = "elevation") -> dict:
     """Sub-pixel registration error (meters) of a pipeline layer vs. its native source.
 

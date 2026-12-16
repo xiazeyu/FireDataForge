@@ -46,10 +46,12 @@ Edit the constants at the top of `run_benchmark.py` (and `../events.txt` to chan
 
 ```json
 {"event": "CA3432611848120191010", "regime": "cold", "rep": 1,
- "wall_s": 118.4, "returncode": 0, "shape": [...], "resolution_m": 30,
- "perimeter_frames": 11, "hrrr_frames": 264, "counts": {...},
- "t_start": "...", "t_end": "..."}
+ "wall_s": 118.4, "returncode": 0, "status": "ok", "reason": null, "error": null,
+ "shape": [...], "resolution_m": 30, "perimeter_frames": 11, "hrrr_frames": 264,
+ "counts": {...}, "layers": {"elevation": "ok", ...}, "t_start": "...", "t_end": "..."}
 ```
+
+`status`, `reason` and `error` are the event's own outcome from `task_summary.json` (`layers`: status per layer); everything after `returncode` is absent when the run wrote no summary.
 
 Per-run logs go to `logs/`; generated cubes under `out/` are deleted after each rep's summary is recorded. `results.jsonl`, `logs/`, `out/`, and `_cache/` are git-ignored.
 

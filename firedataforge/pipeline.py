@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import tempfile
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict
 from datetime import datetime, timezone
@@ -13,14 +14,12 @@ from pyproj import CRS
 from tqdm import tqdm
 
 from firedataforge.config import _firms_map_key, gee_ready
-from firedataforge.constants import (
-    DEFAULT_FIRE_WINDOW_DAYS, FIRELIST_CACHE_NAME, _apply_default_mode,
-)
+from firedataforge.constants import DEFAULT_FIRE_WINDOW_DAYS, FIRELIST_CACHE_NAME
 from firedataforge.errors import LayerUnavailable
 from firedataforge.events import OutsideHrrrCoverage, get_fire_info, get_task_info
 from firedataforge.io import (
-    DATA_EXT, LEGACY_EXT, layer_files, load_numpy, resolve_path,
-    save_coordinates, save_numpy,
+    DATA_EXT, SUMMARY_NAME, _atomic_write_json, _file_lock,
+    layer_files, load_numpy, read_summary, save_coordinates, save_numpy,
 )
 from firedataforge.sources.feds import (
     find_event_gpkg, interpolate_burn_perimeter, process_feds25mtbs,
@@ -46,14 +45,9 @@ GEE_LAYERS = {"elevation", "building_height", "landcover", "lai",
 # Layers that cannot be produced at all without the local FEDS archive.
 FEDS_ONLY_LAYERS = {"fireline"}  # burn_perimeter / fireline_max_frp handled separately
 
-# Per-layer retry budget for transient network/service failures.
 LAYER_MAX_ATTEMPTS = 3
 
-# Some builders emit several output layers whose file names differ from the
-# builder key (e.g. ``landfire`` writes canopy_bulk_density + canopy_cover,
-# ``hrrr`` writes r2 + u10 + v10). Map those output names back to their builder
-# key so ``--only canopy_cover`` / ``--only r2`` select the right builder, not
-# only the builder key. Builder keys still work (they pass through unchanged).
+# Map multi-layer outputs (landfire, hrrr) back to their builder key for --only.
 LAYER_ALIASES = {
     "canopy_bulk_density": "landfire",
     "canopy_cover": "landfire",
@@ -70,22 +64,6 @@ def _normalize_layers(result: Any) -> list[DataLayer]:
     if isinstance(result, list):
         return [layer for layer in result if layer is not None]
     return [result]
-
-
-def _atomic_write_json(path: str, payload: dict) -> str:
-    """Write ``payload`` as indented JSON atomically via unique tmp + replace."""
-    parent = os.path.dirname(path) or "."
-    os.makedirs(parent, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=parent, prefix=f".{os.path.basename(path)}.", suffix=".part")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(payload, fh, indent=2, default=str)
-        _apply_default_mode(tmp)
-        os.replace(tmp, path)
-    finally:
-        if os.path.exists(tmp):
-            os.remove(tmp)
-    return path
 
 
 def _write_task_summary(output_dir: str, event_id: str, summary: dict) -> str:
@@ -115,11 +93,11 @@ def _iso_str(val: Any) -> Optional[str]:
 
 
 def _task_descriptor_from_disk(event_dir: str) -> tuple[Optional[dict[str, Any]], bool]:
-    """Read grid/window descriptors from on-disk ``task_info.npz`` (or ``.npy``).
+    """Read grid/window descriptors from on-disk ``task_info.npz``.
 
     Returns ``(descriptor_or_None, exists_on_disk)``.
     """
-    ti_path = resolve_path(os.path.join(event_dir, f"task_info{DATA_EXT}"))
+    ti_path = os.path.join(event_dir, f"task_info{DATA_EXT}")
     if not os.path.exists(ti_path):
         return None, False
     try:
@@ -139,10 +117,14 @@ def _task_descriptor_from_disk(event_dir: str) -> tuple[Optional[dict[str, Any]]
         return None, True
 
 
+# What has to match before layers from two runs may share a directory.
+_DESCRIPTOR_KEYS = ("crs", "shape", "bounds", "resolution_m", "t_start", "t_end")
+
+
 def _descriptor_clashes(prev: dict[str, Any], current: dict[str, Any]) -> dict[str, Any]:
     """Return keys where ``prev`` and ``current`` grid/time descriptors differ."""
     clashes: dict[str, Any] = {}
-    for k in ("crs", "shape", "bounds", "resolution_m", "t_start", "t_end"):
+    for k in _DESCRIPTOR_KEYS:
         pv = prev.get(k)
         cv = current.get(k)
         if pv is None or cv is None:
@@ -156,9 +138,8 @@ def _descriptor_clashes(prev: dict[str, Any], current: dict[str, Any]) -> dict[s
 
 
 def _managed_layers(event_dir: str, prev_layers: dict) -> dict[str, str]:
-    """Map existing managed paths (including legacy twins) to builder keys."""
-    owners = {name + ext: LAYER_ALIASES.get(name, name)
-              for name in AVAILABLE_LAYERS for ext in (DATA_EXT, LEGACY_EXT)}
+    """Map existing managed paths to builder keys."""
+    owners = {name + DATA_EXT: LAYER_ALIASES.get(name, name) for name in AVAILABLE_LAYERS}
     builders = set(owners.values())
     for key, entry in prev_layers.items():
         # Older partial runs also inventoried arbitrary user files under
@@ -166,14 +147,56 @@ def _managed_layers(event_dir: str, prev_layers: dict) -> dict[str, str]:
         if key not in builders:
             continue
         for field in ("files", "stale_files"):
-            for filename in entry.get(field, []):
+            for filename in entry.get(field) or []:
                 owners.setdefault(filename, key)
     managed = {}
-    for path in layer_files(event_dir, include_twins=True):
+    for path in layer_files(event_dir):
         filename = os.path.basename(path)
         if filename in owners:
             managed[path] = owners[filename]
     return managed
+
+
+def _missing_members(key: str, stems: set[str]) -> list[str]:
+    return [name + DATA_EXT for name, owner in LAYER_ALIASES.items()
+            if owner == key and name not in stems]
+
+
+def _drop_missing_files(event_dir: str, key: str, entry: dict, stale: set[str]) -> None:
+    """Reconcile inherited groups against disk."""
+    names = entry.get("files", [])
+    files = [n for n in names if n not in stale and os.path.isfile(os.path.join(event_dir, n))]
+    if "files" in entry:
+        entry["files"] = files
+    if "stale_files" in entry:
+        entry["stale_files"] = [n for n in entry["stale_files"]
+                                if os.path.isfile(os.path.join(event_dir, n))]
+    if entry["status"] != "ok":
+        return
+    stems = {os.path.splitext(n)[0] for n in files}
+    missing = _missing_members(key, stems)
+    if not files and names and not missing:
+        missing = names
+    if missing:
+        entry.update(status="failed", files=[], reason="missing on disk: " + ", ".join(missing))
+        entry.pop("n_frames", None)
+        if files:
+            entry.setdefault("stale_files", []).extend(files)
+            stale.update(files)
+
+
+def _probe_gee() -> Optional[str]:
+    """Return the last non-interactive readiness failure, or None on success."""
+    for attempt in range(LAYER_MAX_ATTEMPTS):
+        if attempt:
+            time.sleep(2 ** (attempt - 1))
+        try:
+            if gee_ready(raise_on_error=True):
+                return None
+            reason = "readiness check returned False"
+        except Exception as exc:
+            reason = repr(exc)
+    return f"Earth Engine probe failed after {LAYER_MAX_ATTEMPTS} attempts: {reason}"
 
 
 def _remove_event_file(event_dir: str, path: str) -> None:
@@ -191,6 +214,16 @@ def process_single_fire(
     Writes one ``.npz`` per produced layer plus ``coordinates.npz``, ``task_info.npz``,
     and ``task_summary.json`` under ``args.output_dir/<event_id>/``.
     """
+    event_dir = os.path.join(args.output_dir, event_id)
+    os.makedirs(event_dir, exist_ok=True)
+    with _file_lock(event_dir):
+        previous = read_summary(event_dir)
+        with tempfile.TemporaryDirectory(dir=event_dir, prefix=".build-") as stage:
+            return _build_event(event_id, args, show_progress, previous, stage)
+
+
+def _build_event(event_id: str, args: ProcessingArgs, show_progress: bool,
+                 previous: Optional[dict], stage: str) -> dict[str, Any]:
     summary: dict[str, Any] = {
         "event_id": event_id,
         "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -204,7 +237,12 @@ def process_single_fire(
         return only is None or key in only
 
     event_dir = os.path.join(args.output_dir, event_id)
-    summary_path = os.path.join(event_dir, "task_summary.json")
+    prev_summary = previous or {}
+    prev_layers = prev_summary.get("layers", {})
+    interrupted = prev_summary.get("publishing")
+    if only and interrupted:
+        summary.update(status="error", error="Interrupted publication; rerun without --only")
+        return summary
 
     # --- Resolve the event + processing task (the one fatal step) ---
     try:
@@ -220,16 +258,17 @@ def process_single_fire(
         log.warning(f"[{event_id}] excluded: {exc}")
         summary["status"] = "excluded"
         summary["reason"] = str(exc)
-        if only is None or not os.path.exists(summary_path):
+        if previous is None or (only is None and not prev_layers and not interrupted):
             _write_task_summary(args.output_dir, event_id, summary)
         return summary
     except Exception as exc:
         log.error(f"[{event_id}] cannot resolve event: {exc}")
         summary["status"] = "error"
         summary["error"] = str(exc)
-        # Never clobber an existing summary on a failed --only resolve, or a
-        # subsequent --only run would lose its grid guard.
-        if only is None or not os.path.exists(summary_path):
+        # No layer was touched, so a summary that describes them still holds.
+        # Losing it would hide them and take the grid guard from later --only runs.
+        keep = prev_layers if only is None else previous is not None
+        if not keep and not interrupted:
             _write_task_summary(args.output_dir, event_id, summary)
         return summary
 
@@ -256,38 +295,27 @@ def process_single_fire(
         "t_end": task_info.t_end.isoformat(),
     }
     disk_desc, disk_ti_exists = _task_descriptor_from_disk(event_dir)
-    try:
-        with open(summary_path) as fh:
-            prev_summary = json.load(fh)
-    except (OSError, ValueError):
-        prev_summary = {}
-
-    prev_layers = prev_summary.get("layers", {})
     existing_layers = _managed_layers(event_dir, prev_layers)
+    unknown = [k for k in _DESCRIPTOR_KEYS
+               if (disk_desc or {}).get(k) is None and prev_summary.get(k) is None]
+    clash = _descriptor_clashes(disk_desc or {}, current_desc)
+    clash.update(_descriptor_clashes(prev_summary, current_desc))
 
     if only is not None:
         # A partial run adds layers to an existing directory, so its grid AND
         # time window must match what is already persisted on disk. Refuse
         # rather than mix grids/windows, and leave the existing summary untouched.
-        if existing_layers and disk_desc is None and not any(
-            k in prev_summary for k in ("crs", "shape", "bounds")
-        ):
+        if existing_layers and unknown:
             msg = (
-                "existing layer files found but task_info/task_summary grid "
-                "metadata is missing or unreadable; rerun without --only to "
-                "rebuild cleanly"
+                "existing layer files found but their grid/window cannot be checked: "
+                f"neither task_info nor task_summary records {', '.join(unknown)}; "
+                "rerun without --only to rebuild cleanly"
             )
             log.error(f"[{event_id}] {msg}")
             summary["status"] = "error"
             summary["error"] = msg
             return summary
 
-        clash: dict[str, Any] = {}
-        if disk_desc is not None:
-            clash.update(_descriptor_clashes(disk_desc, current_desc))
-        if prev_summary:
-            for k, v in _descriptor_clashes(prev_summary, current_desc).items():
-                clash.setdefault(k, v)
         if clash:
             msg = (f"existing outputs are on another grid/window ({clash}) than this run "
                    f"({ {k: current_desc[k] for k in clash} }); rerun without --only, or "
@@ -296,31 +324,17 @@ def process_single_fire(
             summary["status"] = "error"
             summary["error"] = msg
             return summary
-    else:
-        # Full rerun: if the grid or time window changed (or existing task_info
-        # is unreadable while layers exist), clear old layer files before writing
-        # new descriptors so failed/skipped layers can never leave mismatched files.
-        grid_changed = bool(
-            (disk_desc is not None and _descriptor_clashes(disk_desc, current_desc))
-            or (existing_layers and disk_ti_exists and disk_desc is None)
-            or _descriptor_clashes(prev_summary, current_desc)
-        )
-        if grid_changed and existing_layers:
-            try:
-                for path in existing_layers:
-                    _remove_event_file(event_dir, path)
-                gap_path = os.path.join(event_dir, "data_gaps.json")
-                if os.path.exists(gap_path):
-                    _remove_event_file(event_dir, gap_path)
-            except (OSError, ValueError) as exc:
-                msg = f"Cannot clear previous grid/window: {exc}"
-                log.error(f"[{event_id}] {msg}")
-                summary.update(status="error", error=msg)
-                return summary
-            summary["notes"].append(
-                f"cleared {len(existing_layers)} stale layer file(s) from prior grid/window"
-            )
-            existing_layers.clear()
+
+    grid_changed = bool(clash or unknown or (disk_ti_exists and disk_desc is None))
+    probe = only is None or bool(only & GEE_LAYERS)
+    gee_error = _probe_gee() if probe else None
+    if gee_error:
+        log.warning(f"[{event_id}] {gee_error}")
+        if grid_changed and GEE_LAYERS.intersection(existing_layers.values()):
+            summary.update(status="error", error=(
+                f"{gee_error}; cannot preserve GEE layers on a changed or unknown grid/window"))
+            return summary
+
     if task_info.t_end_estimated:
         summary["notes"].append(
             f"t_end is an estimate (t_start + {DEFAULT_FIRE_WINDOW_DAYS} days): no "
@@ -331,32 +345,29 @@ def process_single_fire(
             "this event has no FEDS perimeter geometry, so its lon/lat bounding box "
             "is the only extent available.")
 
-    # Persist the grid descriptors shared by every layer.
     save_numpy(task_info, DataLayer(name="task_info", data=[asdict(task_info)]),
-               args.output_dir)
-    save_coordinates(task_info, args.output_dir)
+               stage)
+    save_coordinates(task_info, stage)
     log.info(f"[{event_id}] {task_info.name} ({task_info.year}) | "
              f"{task_info.t_start.date()} -> {task_info.t_end.date()} | "
              f"{task_info.resolution} m | {task_info.shape} | {task_info.crs} | "
              f"aoi={task_info.aoi_mode} +{task_info.buffer} m")
 
-    # --- Probe optional dependencies once ---
-    # gee_ready() is non-interactive: it initializes Earth Engine if credentials
-    # already exist and returns False otherwise, never opening a browser. Auth is
-    # handled separately by the setup wizard (`--setup`).
+    # --- Check remaining optional dependencies ---
+    # The GeoPackage is local or known to be absent by now: get_fire_info looked it
+    # up first, and raises when the archive is unreachable.
     has_feds = find_event_gpkg(event_id, task_info.year, cache_dir=args.cache_dir) is not None
-    gee_ok = gee_ready()
-    if not gee_ok:
-        log.warning(f"[{event_id}] Earth Engine unavailable; GEE layers will be skipped")
-    summary.update({"has_feds_archive": has_feds, "earth_engine": gee_ok,
+    summary.update({"has_feds_archive": has_feds,
+                    "earth_engine": gee_error is None if probe else prev_summary.get("earth_engine"),
                     "firms_key": _firms_map_key() is not None})
 
-    # --- Per-layer bookkeeping ---
     def record(key: str, status: str, reason: Optional[str] = None,
                layers: Any = None) -> None:
         entry: dict[str, Any] = {"status": status}
         if reason:
             entry["reason"] = reason
+        if status == "failed" and key in LAYER_ALIASES.values():
+            entry["files"] = []
         layers = _normalize_layers(layers)
         if layers:
             entry["files"] = [f"{layer.name}{DATA_EXT}" for layer in layers]
@@ -370,11 +381,26 @@ def process_single_fire(
 
     def save_and_record(key: str, layers: Any) -> None:
         layers = _normalize_layers(layers)
+        missing = _missing_members(key, {layer.name for layer in layers if layer.data})
+        if missing:
+            record(key, "failed", reason="missing required members: " + ", ".join(missing))
+            return
         if not layers or all(len(layer.data) == 0 for layer in layers):
             record(key, "skipped", reason="no data available")
             return
         for layer in layers:
-            save_numpy(task_info, layer, args.output_dir)
+            save_numpy(task_info, layer, stage)
+            if key in LAYER_ALIASES.values():
+                path = os.path.join(stage, event_id, layer.name + DATA_EXT)
+                check = load_numpy(path)
+                if check.name != layer.name or len(check.data) != len(layer.data):
+                    raise ValueError(f"Failed staged layer verification: {path}")
+        if key == "hrrr" and layers[0].note.get("data_gaps"):
+            gaps = layers[0].note["data_gaps"]
+            write_data_gap_log(task_info, gaps, stage)
+            with open(os.path.join(stage, event_id, "data_gaps.json"), encoding="utf-8") as fh:
+                if json.load(fh)["gaps"] != gaps:
+                    raise ValueError("Failed staged HRRR gap verification")
         record(key, "ok", layers=layers)
 
     # --- Phase 1: FEDS perimeter (local; feeds masking + fireline_max_frp) ---
@@ -445,8 +471,8 @@ def process_single_fire(
         if key in FEDS_ONLY_LAYERS and not has_feds:
             record(key, "skipped", reason="event not in FEDS archive")
             continue
-        if key in GEE_LAYERS and not gee_ok:
-            record(key, "skipped", reason="Earth Engine not authenticated")
+        if key in GEE_LAYERS and gee_error:
+            record(key, "skipped", reason=gee_error)
             continue
         jobs.append(key)
 
@@ -459,11 +485,14 @@ def process_single_fire(
                 return key, "ok", None, _normalize_layers(builders[key]())
             except LayerUnavailable as exc:
                 return key, "skipped", str(exc), []
-            except Exception as exc:  # transient failure -> retry, then give up
+            except PermissionError as exc:
+                return key, "failed", repr(exc), []
+            except Exception as exc:
                 last = exc
                 if attempt + 1 < LAYER_MAX_ATTEMPTS:
                     log.info(f"[{event_id}] '{key}' attempt {attempt + 1} failed "
                              f"({exc}); retrying")
+                    time.sleep(2 ** attempt)
         return key, "failed", repr(last), []
 
     if jobs:
@@ -491,15 +520,6 @@ def process_single_fire(
                                     f"{layer.name}: {note['filled_fraction']:.3%} filled from "
                                     f"{note['filled_from']}, which is not older than the fire "
                                     "and may already show the burn.")
-                    if key == "hrrr" and layers:
-                        note = layers[0].note
-                        gap_path = os.path.join(args.output_dir, event_id,
-                                                "data_gaps.json")
-                        if note.get("data_gaps"):
-                            write_data_gap_log(task_info, note["data_gaps"],
-                                               args.output_dir)
-                        elif os.path.exists(gap_path):
-                            _remove_event_file(event_dir, gap_path)  # a clean rerun supersedes old gaps
                 else:
                     record(key, status, reason=reason)
 
@@ -529,40 +549,86 @@ def process_single_fire(
             except Exception as exc:
                 record("fireline_max_frp", "failed", reason=repr(exc))
 
+    # Commit only after all builders and staged group readbacks have completed.
+    # If interrupted between renames, no file is advertised and --only cannot
+    # accidentally adopt a mix of generations on a subsequent run.
+    _atomic_write_json(os.path.join(event_dir, SUMMARY_NAME), {
+        "event_id": event_id, "status": "error", "layers": {}, "publishing": True,
+        "error": "Incomplete publication; rerun without --only",
+    })
+    if only is None and grid_changed and existing_layers:
+        try:
+            for path in existing_layers:
+                _remove_event_file(event_dir, path)
+            gap_path = os.path.join(event_dir, "data_gaps.json")
+            if os.path.exists(gap_path):
+                _remove_event_file(event_dir, gap_path)
+        except (OSError, ValueError) as exc:
+            msg = f"Cannot clear previous grid/window: {exc}"
+            log.error(f"[{event_id}] {msg}")
+            summary.update(status="error", error=msg)
+            return summary
+        summary["notes"].append(
+            f"cleared {len(existing_layers)} stale layer file(s) from prior grid/window"
+        )
+        existing_layers.clear()
+    staged = os.path.join(stage, event_id)
+    for name in os.listdir(staged):
+        os.replace(os.path.join(staged, name), os.path.join(event_dir, name))
+    gap_path = os.path.join(event_dir, "data_gaps.json")
+    weather = summary["layers"].get("hrrr", {})
+    if (weather.get("status") == "ok" and not built["hrrr"][0].note.get("data_gaps")
+            and os.path.exists(gap_path)):
+        _remove_event_file(event_dir, gap_path)
+
     # --- Finalize ---
-    def counts() -> dict[str, int]:
-        return {s: sum(v["status"] == s for v in summary["layers"].values())
+    def counts(keys) -> dict[str, int]:
+        return {s: sum(summary["layers"][key]["status"] == s for key in keys)
                 for s in ("ok", "skipped", "failed")}
 
-    summary["run_counts"] = counts()
+    requested = set(summary["layers"])
     if only is not None:
         # Carry forward unrequested groups. Only save_and_record can declare
         # a file current for a requested group, even on partial success.
         summary["layers"] = {**prev_layers, **summary["layers"]}
+        # A group that already lists its files is complete: any other file of it is a
+        # leftover, whatever put it there.
+        listed = {key for key, entry in summary["layers"].items()
+                  if entry.get("files") is not None or entry.get("stale_files") is not None}
         for path, key in existing_layers.items():
             fname = os.path.basename(path)
             entry = summary["layers"].setdefault(key, {"status": "ok"})
-            if fname in entry.get("files", []) or fname in entry.get("stale_files", []):
+            files, stale_files = entry.get("files") or [], entry.get("stale_files") or []
+            if fname in files or fname in stale_files:
                 continue
-            if selected(key) or entry.get("status") != "ok":
-                entry.setdefault("stale_files", []).append(fname)
+            if selected(key) or key in listed or entry.get("status") != "ok":
+                entry["stale_files"] = stale_files + [fname]
             else:
-                entry.setdefault("files", []).append(fname)
+                entry["files"] = files + [fname]
                 try:
                     layer = load_numpy(path)
                     if layer.timestamps is not None:
                         entry["n_frames"] = len(layer.data)
                 except Exception:  # unreadable file: still list it, without a count
                     pass
+        stale = {n for entry in summary["layers"].values() for n in entry.get("stale_files", [])}
+        for key, entry in summary["layers"].items():
+            _drop_missing_files(event_dir, key, entry, stale)
+        # A failed group may have just invalidated a sibling listed elsewhere.
+        for entry in summary["layers"].values():
+            if "files" in entry:
+                entry["files"] = [n for n in entry["files"] if n not in stale]
     else:
         ok_files = {
             f for v in summary["layers"].values() if v.get("status") == "ok"
             for f in v.get("files", [])
         }
         removed_stale = []
-        for path in existing_layers:
+        for path, owner in existing_layers.items():
             fname = os.path.basename(path)
-            if fname not in ok_files:
+            if gee_error and owner in GEE_LAYERS:
+                summary["layers"][owner].setdefault("stale_files", []).append(fname)
+            elif fname not in ok_files:
                 _remove_event_file(event_dir, path)
                 removed_stale.append(fname)
         if removed_stale:
@@ -575,7 +641,8 @@ def process_single_fire(
                 and os.path.exists(gap_path)):
             _remove_event_file(event_dir, gap_path)
 
-    summary["counts"] = counts()
+    summary["run_counts"] = counts(requested)
+    summary["counts"] = counts(summary["layers"])
     if summary["counts"]["failed"]:
         summary["status"] = "partial"
     path = _write_task_summary(args.output_dir, event_id, summary)
@@ -585,13 +652,8 @@ def process_single_fire(
     return summary
 
 
-# Public, descriptively named alias for the single-event entry point.
 forge_event = process_single_fire
 
-
-# =============================================================================
-# Batch Processing
-# =============================================================================
 
 def parse_batch_input(batch_input: str) -> list[str]:
     """Parse batch input which can be a file path or comma-separated event IDs.
@@ -603,7 +665,6 @@ def parse_batch_input(batch_input: str) -> list[str]:
     Returns:
         List of event IDs to process.
     """
-    # Check if it's a file
     if os.path.isfile(batch_input):
         log.info(f"Reading event IDs from file: {batch_input}")
         with open(batch_input, 'r') as f:
@@ -611,7 +672,6 @@ def parse_batch_input(batch_input: str) -> list[str]:
         log.info(f"Found {len(event_ids)} event IDs in file")
         return event_ids
     
-    # Otherwise treat as comma-separated
     event_ids = [eid.strip() for eid in batch_input.split(',') if eid.strip()]
     log.info(f"Parsed {len(event_ids)} event IDs from input")
     return event_ids

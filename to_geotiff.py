@@ -9,9 +9,6 @@ frame (band descriptions are the observation timestamps). The ``.npz`` files are
 left untouched and remain the canonical output -- GeoTIFF carries the pixels,
 CRS, and transform, but not the full ``DataLayer`` envelope (``note``,
 ``categories``, provenance).
-
-Legacy 0.1 ``.npy`` layers are read too; convert them first with
-``python main.py --convert-legacy output/`` to drop the pickle dependency.
 """
 
 import argparse
@@ -59,6 +56,9 @@ def main() -> None:
     for event_id, count in results.items():
         print(f"{event_id}: {count} layer(s)")
     print(f"\nDone — {total} GeoTIFF(s) across {len(results)} event(s)")
+    if total == 0:
+        log.error("No layer could be converted")
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

@@ -4,7 +4,6 @@ import logging
 import math
 import os
 import re
-import shutil
 import struct
 import tempfile
 import urllib.error
@@ -14,6 +13,7 @@ from typing import Optional
 
 import numpy as np
 import rioxarray  # noqa: F401  (.rio accessor)
+import xarray as xr
 from pyproj import Transformer
 from rasterio.enums import Resampling
 from rasterio.transform import from_origin
@@ -22,7 +22,8 @@ from tqdm import tqdm
 from firedataforge.constants import (
     CACHE_DIR, DATASETS_DIR, GLOBALWUI_CACHE_NAME, _apply_default_mode,
 )
-from firedataforge.progress import download_to_file
+from firedataforge.errors import LayerUnavailable
+from firedataforge.progress import download_to_file, extract_member
 from firedataforge.schemas import DataLayer, ProcessingTask
 
 log = logging.getLogger(__name__)
@@ -46,12 +47,9 @@ GLOBAL_WUI_CLASSES = {
 DEFAULT_GLOBALWUI_DIR = os.path.join(DATASETS_DIR, "GlobalWUI")
 GLOBALWUI_CACHE_DIR = os.path.join(CACHE_DIR, GLOBALWUI_CACHE_NAME)
 
-# The Global WUI data is distributed only as per-continent zips (no per-tile
-# URLs). The SILVIS geoserver serves them over plain HTTP with byte-range
-# support, so individual ~32 KB tiles can be streamed out of the zip via range
-# requests (read the central directory, then just the one entry) instead of
-# downloading the full ~3.8 GB archive. The EQUI7 tile params below are the
-# North America grid, so only the NA archive is used.
+# Global WUI is distributed only as per-continent zips (~3.8 GB for NA);
+# SILVIS supports HTTP byte ranges, so individual ~32 KB tiles are located through
+# the zip's central directory and streamed. Only NA: the EQUI7 tiles used are its grid.
 GLOBALWUI_ZIP_URL = "https://geoserver.silvis.forest.wisc.edu/geodata/globalwui/NA.zip"
 GLOBALWUI_ZIP_PREFIX = "NA"  # internal path prefix inside the zip (e.g. NA/X..._Y.../WUI.tif)
 
@@ -208,10 +206,7 @@ def download_globalwui_archive(dest_dir: str = DEFAULT_GLOBALWUI_DIR) -> str:
                              disable=None, leave=False):
                 # Strip the leading "NA/" so the local layout is <tile>/WUI.tif.
                 rel = name[len(prefix):] if name.startswith(prefix) else name
-                out_path = os.path.join(dest_dir, rel)
-                os.makedirs(os.path.dirname(out_path), exist_ok=True)
-                with zf.open(name) as src, open(out_path, "wb") as dst:
-                    shutil.copyfileobj(src, dst)
+                extract_member(zf, name, dest_dir, rel)
     finally:
         if os.path.exists(tmp_zip):
             os.remove(tmp_zip)
@@ -257,12 +252,10 @@ def _get_equi7_tiles_for_bounds(
         *bounds, densify_pts=21
     )
     
-    # Calculate tile indices
     tile_size = equi7_params['tile_size']
     origin_y = equi7_params['origin_y']
     
-    # Tile index calculation: tile_x = floor(x / tile_size), tile_y = floor((origin_y - y) / tile_size)
-    # Note: Y increases downward in the tile naming scheme
+    # Note: Y increases downward in the EQUI7 tile naming scheme.
     min_tile_x = int(math.floor(equi7_minx / tile_size))
     max_tile_x = int(math.floor(equi7_maxx / tile_size))
     min_tile_y = int(math.floor((origin_y - equi7_maxy) / tile_size))
@@ -277,6 +270,40 @@ def _get_equi7_tiles_for_bounds(
     return tiles
 
 
+def _read_tile(path: str) -> xr.DataArray:
+    """Read a whole tile, so a truncated file fails here rather than while merging."""
+    with rioxarray.open_rasterio(path) as ds:
+        return ds.load()
+
+
+def _load_tile(tile_id: str, base_dir: str, wui_cache_dir: str) -> Optional[xr.DataArray]:
+    """One WUI tile from the user archive, the cache or the remote archive, in that order.
+
+    When the local copies are unreadable the tile is streamed into the cache,
+    replacing a bad cached file; the user's own archive is left alone. Returns ``None``
+    only for a tile the remote archive does not have (e.g. ocean). Network errors
+    propagate so the pipeline retries.
+    """
+    archive_path = os.path.join(base_dir, tile_id, 'WUI.tif')
+    cache_path = os.path.join(wui_cache_dir, tile_id, 'WUI.tif')
+    unreadable: Optional[Exception] = None
+    for path in (archive_path, cache_path):
+        if not os.path.exists(path):
+            continue
+        try:
+            return _read_tile(path)
+        except Exception as exc:
+            log.warning(f"Unreadable Global WUI tile {path}: {exc}")
+            unreadable = exc
+
+    log.info(f"Streaming Global WUI tile {tile_id} from remote archive...")
+    if _stream_globalwui_tile(tile_id, cache_path):
+        return _read_tile(cache_path)
+    if unreadable is not None:
+        raise unreadable
+    return None
+
+
 def download_globalwui(
     task_info: ProcessingTask,
     base_dir: str = DEFAULT_GLOBALWUI_DIR,
@@ -289,74 +316,48 @@ def download_globalwui(
     """
     log.info(f"Processing Global WUI data for event_id: {task_info.event_id}")
 
-    # Streamed tiles cache under the fixed ``GlobalWUI`` subfolder of the root.
     wui_cache_dir = os.path.join(cache_dir, GLOBALWUI_CACHE_NAME)
 
-    # Get tiles that intersect with task bounds
     tiles_needed = _get_equi7_tiles_for_bounds(task_info.bounds, task_info.crs)
     log.info(f"Required EQUI7 tiles: {tiles_needed}")
     
-    # Load and merge tiles using rioxarray
     tile_datasets = []
     missing_tiles = []
     
     for tile_id in tiles_needed:
-        # Prefer the user archive (datasets/), then the software cache (cache/).
-        archive_path = os.path.join(base_dir, tile_id, 'WUI.tif')
-        cache_path = os.path.join(wui_cache_dir, tile_id, 'WUI.tif')
-        if os.path.exists(archive_path):
-            tile_path = archive_path
-        elif os.path.exists(cache_path):
-            tile_path = cache_path
+        ds = _load_tile(tile_id, base_dir, wui_cache_dir)
+        if ds is None:
+            log.warning(
+                f"Tile {tile_id} not in remote WUI archive "
+                f"(may be outside North America / WUI coverage)"
+            )
+            missing_tiles.append(tile_id)
         else:
-            # Stream the tile out of the remote archive into the cache.
-            # Return False = tile genuinely absent from NA.zip (e.g. ocean);
-            # let network / stream exceptions propagate so pipeline retries.
-            tile_path = cache_path
-            log.info(f"Streaming Global WUI tile {tile_id} from remote archive...")
-            if not _stream_globalwui_tile(tile_id, tile_path):
-                log.warning(
-                    f"Tile {tile_id} not in remote WUI archive "
-                    f"(may be outside North America / WUI coverage)"
-                )
-                missing_tiles.append(tile_id)
-                continue
-
-        try:
-            ds = rioxarray.open_rasterio(tile_path)
             tile_datasets.append(ds)
             log.debug(f"Loaded tile: {tile_id}")
-        except Exception as e:
-            log.warning(f"Error loading tile {tile_id}: {e}")
-            missing_tiles.append(tile_id)
 
     if not tile_datasets:
-        raise FileNotFoundError(
-            f"No Global WUI tiles found for region. "
-            f"Expected tiles: {tiles_needed}. "
-            f"Could not load them locally or stream them from {GLOBALWUI_ZIP_URL}."
+        raise LayerUnavailable(
+            f"No Global WUI coverage: {GLOBALWUI_ZIP_URL} has none of the tiles "
+            f"{tiles_needed}"
         )
     
     if missing_tiles:
         log.warning(f"Missing tiles (may be outside WUI coverage): {missing_tiles}")
     
-    # Merge tiles if multiple
     if len(tile_datasets) == 1:
         merged = tile_datasets[0]
     else:
         from rioxarray.merge import merge_arrays
         merged = merge_arrays(tile_datasets)
     
-    # Reproject to task CRS and clip to bounds
     t_minx, t_miny, t_maxx, t_maxy = task_info.bounds
     
-    # Create the target transform
     target_transform = from_origin(
         t_minx, t_maxy,
         task_info.resolution, task_info.resolution
     )
     
-    # Reproject and resample
     reprojected = merged.rio.reproject(
         dst_crs=task_info.crs,
         shape=task_info.shape,
@@ -364,18 +365,15 @@ def download_globalwui(
         resampling=Resampling.nearest,  # Use nearest neighbor for categorical data
     )
     
-    # Extract data array
     data_array = reprojected.values
     
-    # Handle band dimension if present
     if data_array.ndim == 3:
-        data_array = data_array[0]  # Take first band
+        data_array = data_array[0]
     
     assert data_array.shape == task_info.shape, (
         f"Shape mismatch: got {data_array.shape}, expected {task_info.shape}"
     )
     
-    # Convert to uint8
     data_array = data_array.astype(np.uint8)
     
     log.info(f"✓ Processed Global WUI data: {data_array.shape}, "

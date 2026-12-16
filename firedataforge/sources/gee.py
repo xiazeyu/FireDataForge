@@ -33,7 +33,7 @@ def _ensure_ee_initialized() -> None:
         GEEProjectNotConfiguredError: If no GEE project is configured.
     """
     # Use the project persisted during setup (.env / `earthengine set_project`).
-    project = os.environ.get("EARTHENGINE_PROJECT") or None
+    project = os.environ.get("EARTHENGINE_PROJECT", "").strip() or None
 
     def _init() -> None:
         if project:
@@ -42,7 +42,6 @@ def _ensure_ee_initialized() -> None:
             ee.Initialize()
 
     try:
-        # Check if already initialized
         ee.Number(1).getInfo()
     except Exception:
         log.info("Earth Engine not initialized. Attempting to initialize...")
@@ -80,7 +79,9 @@ def _ensure_ee_initialized() -> None:
 GEE_MAX_REQUEST_BYTES = 40 * 1024 * 1024
 # Size the strips for the worst case (float64 pixels) so any band type fits.
 GEE_WORST_CASE_BYTES_PER_PX = 8
-# Strips are halved on "User memory limit exceeded", but never below this height.
+# Strips are halved when Earth Engine reports one of these compute limits ("User
+# memory limit exceeded", "Computation timed out"), but never below this height.
+GEE_STRIP_TOO_BIG = ("memory limit", "computation timed out")
 GEE_MIN_STRIP_ROWS = 32
 
 
@@ -102,6 +103,33 @@ def _download_processed_image(
     Raises:
         ValueError: If download fails.
     """
+    return _download_band(image, task_info, band_name)[0]
+
+
+def _download_rgb(image: ee.Image, task_info: ProcessingTask) -> list[np.ndarray]:
+    """Download the ``R``, ``G`` and ``B`` bands of one Earth Engine image.
+
+    The bands share one expression and so one compute cost: a strip height that
+    worked for one band is where the next one starts.
+    """
+    bands = []
+    max_rows = None
+    for band in ('R', 'G', 'B'):
+        data, max_rows = _download_band(image, task_info, band, max_rows)
+        bands.append(data)
+    return bands
+
+
+def _download_band(
+    image: ee.Image,
+    task_info: ProcessingTask,
+    band_name: str,
+    max_rows: Optional[int] = None,
+) -> tuple[np.ndarray, int]:
+    """Download one band in strips of at most ``max_rows`` rows.
+
+    Returns the array and the strip height it ended up with.
+    """
     _ensure_ee_initialized()
 
     log.info(f"Downloading band '{band_name}' via geemap...")
@@ -113,16 +141,18 @@ def _download_processed_image(
 
     # Earth Engine caps a single computePixels request at 48 MiB. Large AOIs
     # (e.g. a 4000 x 2500 px float grid, ~80 MB) are fetched as horizontal
-    # strips on the same pixel grid and stitched back together. Compute memory is
-    # capped separately and depends on the image expression (e.g. a median over
-    # hundreds of scenes), so a strip that exceeds it is retried at half height.
+    # strips on the same pixel grid and stitched back together. Compute memory and
+    # time are capped separately and depend on the image expression (e.g. a median
+    # over hundreds of scenes), so a strip that exceeds them is retried at half height.
     height, width = task_info.shape
     minx, miny, maxx, maxy = task_info.bounds
     res = task_info.resolution
     rows_per_strip = max(1, GEE_MAX_REQUEST_BYTES // (width * GEE_WORST_CASE_BYTES_PER_PX))
+    if max_rows is not None:
+        rows_per_strip = min(rows_per_strip, max_rows)
     n_strips = -(-height // rows_per_strip)
     if n_strips > 1:
-        log.info(f"AOI {height}x{width} exceeds the Earth Engine request limit; "
+        log.info(f"AOI {height}x{width} exceeds the Earth Engine limits; "
                  f"downloading '{band_name}' in {n_strips} strips")
 
     strips: list[np.ndarray] = []
@@ -134,11 +164,11 @@ def _download_processed_image(
         try:
             data = geemap.ee_to_numpy(image, region=roi)
         except Exception as e:
-            if "memory limit" in str(e).lower() and r1 - r0 > GEE_MIN_STRIP_ROWS:
-                # Keep the smaller height for the remaining rows of this band.
+            too_big = any(limit in str(e).lower() for limit in GEE_STRIP_TOO_BIG)
+            if too_big and r1 - r0 > GEE_MIN_STRIP_ROWS:
                 rows_per_strip = max(GEE_MIN_STRIP_ROWS, (r1 - r0) // 2)
-                log.info(f"Earth Engine ran out of memory on '{band_name}' rows "
-                         f"{r0}:{r1}; retrying in strips of {rows_per_strip} rows")
+                log.info(f"Earth Engine could not compute '{band_name}' rows {r0}:{r1} "
+                         f"({e}); retrying in strips of {rows_per_strip} rows")
                 continue
             log.error(f"Error downloading with geemap: {e}")
             raise e
@@ -159,7 +189,7 @@ def _download_processed_image(
     assert data.shape == task_info.shape, \
         f"Error: Downloaded data shape {data.shape} does not match expected shape {task_info.shape}"
 
-    return data
+    return data, rows_per_strip
 
 
 def download_gee_task(
@@ -212,10 +242,6 @@ def download_gee_task(
         source=f"Google Earth Engine: {label}",
     )
 
-
-# =============================================================================
-# Data Download Functions
-# =============================================================================
 
 # USGS 3DEP DEMs, finest first. The 1 m lidar DEM has gaps (none of Alaska's
 # fires, patches elsewhere); the 10 m DEM covers the US seamlessly and fills them.
@@ -348,32 +374,32 @@ def _get_gba_tile_ids(bounds: tuple[float, float, float, float]) -> list[str]:
     representing {WestLon}_{NorthLat}_{EastLon}_{SouthLat}.
     
     Args:
-        bounds: Bounding box as (minx, miny, maxx, maxy) in EPSG:4326.
+        bounds: Bounding box as (minx, miny, maxx, maxy) in EPSG:4326;
+            ``minx > maxx`` means that it crosses the antimeridian.
     
     Returns:
         List of full GEE asset paths for the required tiles.
     """
     min_x, min_y, max_x, max_y = bounds
+    if min_x > max_x:
+        return (_get_gba_tile_ids((min_x, min_y, 180.0, max_y))
+                + _get_gba_tile_ids((-180.0, min_y, max_x, max_y)))
 
-    # Align to 5-degree grid
     start_x = math.floor(min_x / 5.0) * 5
     start_y = math.floor(min_y / 5.0) * 5
 
     tile_paths = []
     base_path = "projects/sat-io/open-datasets/GLOBAL_BUILDING_ATLAS"
 
-    # Iterate through 5x5 degree grid cells
     curr_x = start_x
     while curr_x < max_x:
         curr_y = start_y
         while curr_y < max_y:
-            # Tile corners
             tile_w = int(curr_x)
             tile_s = int(curr_y)
             tile_e = int(curr_x + 5)
             tile_n = int(curr_y + 5)
 
-            # Format tile ID
             part1 = _format_lat_lon_string(tile_w, is_lon=True)
             part2 = _format_lat_lon_string(tile_n, is_lon=False)
             part3 = _format_lat_lon_string(tile_e, is_lon=True)
@@ -415,7 +441,6 @@ def download_building_height(task_info: ProcessingTask) -> DataLayer:
         task_info.crs, "EPSG:4326", always_xy=True)
     latlon_bounds = transformer.transform_bounds(*task_info.bounds, densify_pts=21)
 
-    # Determine which tiles we need
     tile_paths = _get_gba_tile_ids(latlon_bounds)
     log.info(f"Identified GBA tiles: {tile_paths}")
 
@@ -491,7 +516,6 @@ def download_building_height(task_info: ProcessingTask) -> DataLayer:
             note=note,
         )
 
-    # Compute area-weighted average height
     def add_weighted_height(feature):
         """Add height*area and area properties for weighted averaging."""
         height = ee.Number(feature.get('height'))
@@ -502,24 +526,20 @@ def download_building_height(task_info: ProcessingTask) -> DataLayer:
 
     clipped = clipped.map(add_weighted_height)
 
-    # Sum of (height * area) per pixel
     height_x_area_raster = clipped.reduceToImage(
         properties=["height_x_area"],
         reducer=ee.Reducer.sum()
     )
 
-    # Sum of area per pixel
     area_raster = clipped.reduceToImage(
         properties=["footprint_area"],
         reducer=ee.Reducer.sum()
     )
 
-    # Weighted average: sum(height * area) / sum(area)
     height_raster = height_x_area_raster.divide(
         area_raster
     ).unmask(0).rename(dataset_name)
 
-    # Download
     data_array = _download_processed_image(
         height_raster, task_info, band_name=dataset_name
     )
@@ -585,7 +605,6 @@ def download_tc(task_info: ProcessingTask) -> DataLayer:
     """
     log.info(f"Downloading LAI data for event_id: {task_info.event_id}")
 
-    # LAI tile asset paths
     ASSET_ROOT = 'projects/tc-global-urban/assets/'
     FILENAMES = [
         'LAI_Grid_30deg_101_2020-07-02', 'LAI_Grid_30deg_102_2020-07-02', 'LAI_Grid_30deg_103_2020-07-02',
@@ -621,7 +640,6 @@ def download_tc(task_info: ProcessingTask) -> DataLayer:
 
     image_list = [prepare_lai_image(name) for name in FILENAMES]
 
-    # Call Generic Downloader
     data = download_gee_task(
         task_info=task_info,
         dataset_name="lai",
@@ -640,10 +658,6 @@ def download_tc(task_info: ProcessingTask) -> DataLayer:
         unit="m2/m2",
     )
 
-
-# =============================================================================
-# Satellite Imagery Functions
-# =============================================================================
 
 # Sentinel-2 scene-classification (SCL) classes dropped per pixel: cloud shadow,
 # medium/high-probability cloud, thin cirrus, snow/ice.
@@ -691,17 +705,8 @@ def download_sentinel2_rgb(task_info: ProcessingTask) -> DataLayer:
     # Scale Sentinel-2 values to 0-255 range (divide by 3000 for brighter visualization)
     image = image.divide(3000).multiply(255).clamp(0, 255)
 
-    # Download RGB bands
-    rgb_data = []
-    for band in ['R', 'G', 'B']:
-        band_image = image.select(band).reproject(
-            crs=task_info.crs,
-            scale=task_info.resolution
-        )
-        data_array = _download_processed_image(band_image, task_info, band)
-        rgb_data.append(data_array)
+    rgb_data = _download_rgb(image, task_info)
 
-    # Stack into (H, W, 3) array
     rgb_array = np.stack(rgb_data, axis=-1).astype(np.uint8)
 
     log.info(f"✓ Downloaded sentinel2_rgb imagery: {rgb_array.shape}")
@@ -753,7 +758,6 @@ def download_terrain_rgb(task_info: ProcessingTask) -> DataLayer:
 
     roi = ee.Geometry.Rectangle(task_info.bounds, task_info.crs, False)
 
-    # Same DEM as the elevation layer (3DEP 1 m, gaps filled from 10 m).
     elevation, dem_info = _dem_image(task_info)
     native_res = dem_info['native_resolution']
 
@@ -790,14 +794,7 @@ def download_terrain_rgb(task_info: ProcessingTask) -> DataLayer:
     shaded = tint.multiply(shade).clamp(0, 255).rename(['R', 'G', 'B'])
     shaded = shaded.resample('bilinear')
 
-    rgb_data = []
-    for band in ['R', 'G', 'B']:
-        band_image = shaded.select(band).reproject(
-            crs=task_info.crs,
-            scale=task_info.resolution,
-        )
-        data_array = _download_processed_image(band_image, task_info, band)
-        rgb_data.append(data_array)
+    rgb_data = _download_rgb(shaded, task_info)
 
     rgb_array = np.stack(rgb_data, axis=-1).clip(0, 255).astype(np.uint8)
 

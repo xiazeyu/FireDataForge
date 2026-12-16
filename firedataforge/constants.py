@@ -61,7 +61,7 @@ def _load_env_early(path: Optional[str] = None) -> None:
         os.environ.setdefault(key, value)
 
 
-# Load .env before freezing path/flag defaults (real env vars take precedence).
+# Before the path/flag defaults below are frozen.
 _load_env_early()
 
 
@@ -69,7 +69,6 @@ _load_env_early()
 DATASETS_DIR = os.environ.get("FIREDATAFORGE_DATASETS", "datasets")
 CACHE_DIR = os.environ.get("FIREDATAFORGE_CACHE", "cache")
 
-# Fixed subfolder/file names under cache_dir.
 HERBIE_CACHE_NAME = "herbie"
 FIRMS_CACHE_NAME = "FIRMS"
 FEDS_CACHE_NAME = "FEDS25MTBS"
@@ -96,6 +95,7 @@ FEDS_MTBS_ZIP_NAME = "FEDS25MTBS.zip"
 FEDS_MTBS_ZIP_URL = (
     f"https://zenodo.org/records/{FEDS_MTBS_ZENODO_RECORD}/files/{FEDS_MTBS_ZIP_NAME}"
 )
+FEDS_MTBS_YEARS = (2012, 2024)
 # Separate ~280 MB fire-list GeoPackage (not inside FEDS25MTBS.zip).
 FEDS_MTBS_FIRELIST_NAME = "fireslist_FEDS25MTBS_2012-2024.geojson"
 FEDS_MTBS_FIRELIST_URL = (
@@ -118,7 +118,6 @@ DEFAULT_FIRELIST_CACHE = os.path.join(CACHE_DIR, FIRELIST_CACHE_NAME)
 # Fallback window length (days) when neither FEDS perimeter nor end date is available.
 DEFAULT_FIRE_WINDOW_DAYS = 15
 
-# Offline FIRMS CSV patterns and columns.
 FIRMS_FILE_PATTERNS = ("fire_archive_SV-C2_*.csv", "fire_nrt_SV-C2_*.csv")
 FIRMS_USECOLS = ['latitude', 'longitude', 'acq_date', 'acq_time', 'satellite', 'frp', 'confidence', 'daynight']
 
@@ -139,7 +138,7 @@ __all__ = [
     'FEDS_DIR', 'DEFAULT_FIREPIX_DIR', 'FEDS_CACHE_DIR',
     'DEFAULT_FIRELIST_CACHE', 'DEFAULT_FIRE_WINDOW_DAYS',
     'FEDS_MTBS_ZENODO_DOI', 'FEDS_MTBS_ZENODO_RECORD', 'FEDS_MTBS_ZENODO_URL',
-    'FEDS_MTBS_CHEN_DOI', 'FEDS_MTBS_ZIP_NAME', 'FEDS_MTBS_ZIP_URL',
+    'FEDS_MTBS_CHEN_DOI', 'FEDS_MTBS_ZIP_NAME', 'FEDS_MTBS_ZIP_URL', 'FEDS_MTBS_YEARS',
     'FEDS_MTBS_FIRELIST_NAME', 'FEDS_MTBS_FIRELIST_URL', 'LAZY_FETCH_DEFAULT',
     'EXAMPLES_ZENODO_DOI', 'EXAMPLES_ZENODO_RECORD', 'EXAMPLES_ZENODO_URL',
     'EXAMPLES_ZIP_NAME',

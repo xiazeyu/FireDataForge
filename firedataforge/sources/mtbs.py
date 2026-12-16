@@ -39,7 +39,6 @@ PROVISIONAL_IA: dict[str, dict] = {
     },
 }
 
-# Attributes requested from the MTBS service (shared by single-event + bulk paths).
 _MTBS_OUT_FIELDS = (
     "fire_id,fire_name,year,acres,ig_date,startmonth,startday,"
     "fire_type,asmnt_type,irwinid,map_id"
@@ -77,8 +76,8 @@ def _bbox_from_rings(rings: list) -> Optional[tuple[float, float, float, float]]
 
 def _record_from_feature(feature: dict, fallback_id: Optional[str]) -> Optional[dict]:
     """Convert an Esri feature into a metadata record, or None if it has no geometry."""
-    attrs = feature.get("attributes", {})
-    bounds = _bbox_from_rings(feature.get("geometry", {}).get("rings") or [])
+    attrs = feature.get("attributes") or {}
+    bounds = _bbox_from_rings((feature.get("geometry") or {}).get("rings") or [])
     if bounds is None:
         return None
     event_id = attrs.get("fire_id") or fallback_id
