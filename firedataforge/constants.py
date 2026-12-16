@@ -118,6 +118,18 @@ DEFAULT_FIRELIST_CACHE = os.path.join(CACHE_DIR, FIRELIST_CACHE_NAME)
 # Fallback window length (days) when neither FEDS perimeter nor end date is available.
 DEFAULT_FIRE_WINDOW_DAYS = 15
 
+# Pre-fire LAI group (``--only lai``): every member must be produced for the group to be ok.
+LAI_LAYERS = ("lai_tc", "lai_prefire", "lai_peak", "lai_prefire_source")
+LAI_WINDOWS_DAYS = (30, 60, 90)       # lai_prefire: 30 d, gaps filled from 60 d then 90 d
+LAI_PEAK_WINDOW_DAYS = 60             # lai_peak: 6 consecutive 60 d windows (360 d)
+LAI_PEAK_N_WINDOWS = 6
+LAI_PEAK_MIN_OBS = 2                  # clear (platform, UTC date) observations per window
+LAI_SOURCE_LEGEND = {0: "nodata", 1: "30d", 2: "60d", 3: "90d", 4: "water"}
+
+# Files a newer release renamed, mapped to the group that supersedes them. They are never
+# current and are removed once that group is rebuilt.
+RETIRED_FILES = {"lai.npz": "lai"}  # v0.3.0 TC LAI, now lai_tc.npz
+
 FIRMS_FILE_PATTERNS = ("fire_archive_SV-C2_*.csv", "fire_nrt_SV-C2_*.csv")
 FIRMS_USECOLS = ['latitude', 'longitude', 'acq_date', 'acq_time', 'satellite', 'frp', 'confidence', 'daynight']
 
@@ -137,6 +149,8 @@ __all__ = [
     'DEFAULT_FIRMS_DIR',
     'FEDS_DIR', 'DEFAULT_FIREPIX_DIR', 'FEDS_CACHE_DIR',
     'DEFAULT_FIRELIST_CACHE', 'DEFAULT_FIRE_WINDOW_DAYS',
+    'LAI_LAYERS', 'LAI_WINDOWS_DAYS', 'LAI_PEAK_WINDOW_DAYS', 'LAI_PEAK_N_WINDOWS',
+    'LAI_PEAK_MIN_OBS', 'LAI_SOURCE_LEGEND', 'RETIRED_FILES',
     'FEDS_MTBS_ZENODO_DOI', 'FEDS_MTBS_ZENODO_RECORD', 'FEDS_MTBS_ZENODO_URL',
     'FEDS_MTBS_CHEN_DOI', 'FEDS_MTBS_ZIP_NAME', 'FEDS_MTBS_ZIP_URL', 'FEDS_MTBS_YEARS',
     'FEDS_MTBS_FIRELIST_NAME', 'FEDS_MTBS_FIRELIST_URL', 'LAZY_FETCH_DEFAULT',

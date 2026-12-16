@@ -19,7 +19,8 @@ A framework for retrieving and harmonizing multi-source wildfire geospatial data
 | HRRR | 2 m relative humidity & 10 m wind components (CONUS HRRR / HRRR-Alaska) | 3 km | Hourly (AK: 3-hourly) | `r2`, `u10`, `v10` |
 | Global Building Atlas | Per-building heights rasterized by area-weighted mean | 3 m | Static | `building_height` |
 | ESA WorldCover | Land cover classification (11 classes, 2021) | 10 m | Static | `landcover` |
-| Global LAI | Sentinel-2 Leaf Area Index (2020 snapshot) | 10 m | Static | `lai` |
+| HLS v2.0 + SL2P | Pre-fire effective LAI from Landsat-8/9 + Sentinel-2 ([details](#pre-fire-lai)) | 30 m | 30 / 60 / 90 d and 360 d before ignition | `lai_prefire`, `lai_prefire_source`, `lai_peak` |
+| Global LAI | Sentinel-2 Leaf Area Index (2020 snapshot, for comparison) | 10 m | Static | `lai_tc` |
 | Sentinel-2 Mosaic | Pre-fire cloud/snow-free RGB median (180 d before ignition, fallback 365 d) | 10 m | Pre-fire composite | `sentinel2_rgb` |
 | Global WUI | Wildland–Urban Interface classes (ca. 2020) | 10 m | Static | `wui` |
 
@@ -59,7 +60,7 @@ For 2012–2024 fires, if the FEDS-MTBS archive remains unreachable after retrie
 
 | Dependency | Config | Unlocks | Fallback if absent |
 |------------|--------|---------|--------------------|
-| Google Earth Engine | `earthengine authenticate` + `set_project` (optional `EARTHENGINE_PROJECT`) | `elevation`, `terrain_rgb`, `building_height`, `landcover`, `lai`, `sentinel2_rgb` | Those layers skipped |
+| Google Earth Engine | `earthengine authenticate` + `set_project` (optional `EARTHENGINE_PROJECT`) | `elevation`, `terrain_rgb`, `building_height`, `landcover`, `lai_*`, `sentinel2_rgb` | Those layers skipped |
 | NASA FIRMS key | `FIRMS_MAP_KEY` ([free key](https://firms.modaps.eosdis.nasa.gov/api/map_key/)) | `frp_daytime`, `frp_nighttime` (any year via Area API) | Pre-2025 uses FEDS firepix; else local `datasets/FIRMS/` CSVs or skipped |
 | FEDS-MTBS archive | Optional `datasets/FEDS25MTBS/` | `burn_perimeter`, `fireline`, `fireline_max_frp`, masked FRP, tight window | Auto-streamed per fire from [Zenodo](https://doi.org/10.5281/zenodo.20187962) into `cache/` |
 | None | — | `canopy_bulk_density`, `canopy_cover`, `wui`, `recent_burn`, `hrrr` | Public services; HRRR starts 2014-09-30 (CONUS) / 2018-09-17 (AK) |
@@ -124,9 +125,9 @@ Any valid MTBS Event ID works — unknown IDs are resolved live from [mtbs.gov](
 | `--only` | Comma-separated subset of features to run | all |
 | `-v, --verbose` | Verbose logging | False |
 
-**`--only` layer names** (each matches an output filename stem; convenience aliases: `landfire` = `canopy_bulk_density,canopy_cover`, `hrrr` = `r2,u10,v10`):
+**`--only` layer names** (each matches an output filename stem; groups are built and replaced as a whole, and any member name selects its group: `landfire` = `canopy_bulk_density,canopy_cover`, `hrrr` = `r2,u10,v10`, `lai` = `lai_tc,lai_prefire,lai_peak,lai_prefire_source`):
 
-`burn_perimeter`, `fireline`, `fireline_max_frp`, `frp_daytime`, `frp_nighttime`, `elevation`, `terrain_rgb`, `canopy_bulk_density`, `canopy_cover`, `recent_burn`, `building_height`, `landcover`, `lai`, `sentinel2_rgb`, `wui`, `r2`, `u10`, `v10`.
+`burn_perimeter`, `fireline`, `fireline_max_frp`, `frp_daytime`, `frp_nighttime`, `elevation`, `terrain_rgb`, `canopy_bulk_density`, `canopy_cover`, `recent_burn`, `building_height`, `landcover`, `lai_tc`, `lai_prefire`, `lai_peak`, `lai_prefire_source`, `sentinel2_rgb`, `wui`, `r2`, `u10`, `v10`.
 
 ```bash
 python main.py CA3432611848120191010 -r 10 -v                       # 10 m grid
@@ -161,13 +162,29 @@ output/CA3432611848120191010/
 ├── recent_burn.npz         # (1, H, W) float (NaN = unburned)
 ├── building_height.npz     # (1, H, W) float
 ├── landcover.npz           # (1, H, W) int16
-├── lai.npz                 # (1, H, W) float
+├── lai_prefire.npz         # (1, H, W) float32, pre-fire HLS SL2P LAI
+├── lai_prefire_source.npz  # (1, H, W) uint8, window used per cell
+├── lai_peak.npz            # (1, H, W) float32, 360 d pre-fire peak LAI
+├── lai_tc.npz              # (1, H, W) float32, 2020 snapshot
 ├── sentinel2_rgb.npz       # (1, H, W, 3) uint8
 ├── wui.npz                 # (1, H, W) uint8
 └── r2.npz, u10.npz, v10.npz # (T, h, w) float on coarser ~500 m HRRR grid
 ```
 
 A full run removes managed layers it did not regenerate. `--only` keeps unselected layers. In scripts, use `firedataforge.io.current_files(event_dir)` to skip stale layers.
+
+### Pre-fire LAI
+
+`--only lai` writes four layers on the task grid. Imagery stops at 00:00 UTC of the ignition day.
+
+| File | Content |
+|------|---------|
+| `lai_prefire.npz` | Main LAI input. SL2P LAI of each clear HLS v2.0 L30/S30 observation, per-pixel median over the 30 days before ignition, then the mean of valid 30 m pixels per cell. Cells without a 30 d value use the 60 d, then the 90 d median. HLS water is `0`. |
+| `lai_prefire_source.npz` | Window behind each `lai_prefire` cell: `0` no observation (LAI `0`), `1` 30 d, `2` 60 d, `3` 90 d, `4` water. |
+| `lai_peak.npz` | Largest LAI of six consecutive 60 d windows over the 360 days before ignition (median reflectance of ≥ 2 clear observations, then SL2P). For comparison and sensitivity checks. |
+| `lai_tc.npz` | The 2020 Sentinel-2 LAI snapshot (`lai.npz` before 0.3.1). For comparison only. |
+
+SL2P uses the LEAF-Toolbox generic Landsat-8 network (commit `607a3c3`, MIT) with NBAR geometry; its weights are bundled, so no extra Earth Engine asset is needed. The LAI is effective (green) LAI. `lai_prefire.note` records `missing_fraction_30d` (land cells, HLS water excluded), the source shares, scene counts per window, the cutoff and the weight provenance. Fires without HLS imagery in the 90 days before ignition (HLS starts in 2013) skip the group.
 
 ### Reading & Running from Python
 
@@ -203,8 +220,9 @@ python examples/fire_spread_demo.py output/<event>   # NumPy cellular fire-sprea
 GeoTIFF exports carry pixels, CRS, affine transform, and per-band timestamps, while `.npz` remains canonical for full metadata (`note`, `categories`, provenance). See [`validation/README.md`](validation/README.md) and [`benchmark/README.md`](benchmark/README.md) for quantitative validation and timing scripts.
 
 <details>
-<summary><strong>Version history (0.3 / 0.2)</strong></summary>
+<summary><strong>Version history (0.3.1 / 0.3 / 0.2)</strong></summary>
 
+- **Changed in 0.3.1:** `--only lai` builds the [pre-fire LAI](#pre-fire-lai) group. `lai.npz` is renamed `lai_tc.npz`; rebuilding the group removes the old file, and readers never treat it as current.
 - **Changed in 0.3 (`SCHEMA_VERSION = "3.0"`):** Values and timestamps changed. Regenerate older outputs before combining them with new ones.
   - All timestamps standardized to UTC.
   - Pre-fire LANDFIRE selected per fire year directly from USGS image services (no GEE); post-fire border fills tracked in `note`. Pre-fire Sentinel-2 window (`-180 d`, fallback `-365 d`).
@@ -244,7 +262,7 @@ firedataforge/
 ├── schemas.py, constants.py, config.py, errors.py
 ├── events.py, io.py, geotiff.py, pipeline.py, cli.py
 ├── examples.py, remote_archive.py, progress.py
-└── sources/ (mtbs, feds, frp, gee, landfire, weather, wui, nifc)
+└── sources/ (mtbs, feds, frp, gee, sl2p, landfire, weather, wui, nifc)
 ```
 
 </details>
@@ -255,7 +273,8 @@ Every source is reprojected to the target CRS using a fixed, direction-independe
 
 | Data type | Layers | Method | Notes |
 |-----------|--------|--------|-------|
-| Continuous raster | `elevation`, `canopy_*`, `lai`, `r2`, `u10`, `v10` | Bilinear | Smooth; upsampling coarse sources (e.g. 3 km HRRR) adds no real detail |
+| Continuous raster | `elevation`, `canopy_*`, `lai_tc`, `r2`, `u10`, `v10` | Bilinear | Smooth; upsampling coarse sources (e.g. 3 km HRRR) adds no real detail |
+| HLS composite | `lai_prefire`, `lai_peak` | Mean of valid 30 m pixels | `lai_prefire_source` records the window for `lai_prefire` only |
 | Categorical raster | `landcover`, `wui` | Nearest neighbour | Preserves discrete classes and narrow features (e.g. WUI strips) |
 | RGB display | `sentinel2_rgb`, `terrain_rgb` | Nearest / bilinear | Visualization layers |
 | Vector polygon | `burn_perimeter`, `fireline` | Rasterize (`all_touched`) | Keeps thin firelines intact on coarse grids |
@@ -271,7 +290,9 @@ Each detection `F` (MW) is spread over a Gaussian kernel of `σ = (375 m / resol
 
 | Layer(s) | dtype | Absent / Nodata Sentinel |
 |----------|-------|--------------------------|
-| `elevation`, `canopy_*`, `lai`, `building_height` | int16 / float | `0` (no NaN; LANDFIRE records mapped fraction in `note['coverage']`) |
+| `elevation`, `canopy_*`, `lai_tc`, `building_height` | int16 / float | `0` (no NaN; LANDFIRE records mapped fraction in `note['coverage']`) |
+| `lai_prefire`, `lai_peak` | float32 | `0` for water or no observation (no NaN) |
+| `lai_prefire_source` | uint8 | `0` = no observation (a class, not a nodata value); `4` = water |
 | `landcover` | int16 | `0` (classes are 10–100) |
 | `wui` | uint8 | `0` = water/nodata; `255` = missing tile (`note['missing_tiles']`); classes 1–8 |
 | `recent_burn` | float | `NaN` = unburned in lookback window |
@@ -315,7 +336,7 @@ Each fire uses the newest USGS LANDFIRE image-service version older than its ign
 | 2025 | LF2024 | `true` |
 | ≥ 2026 | LF2025 | `true` |
 
-LF2016 stops at the US border; unmapped cells are filled from LF2023 (`filled_from`, `filled_fraction` in `note`, `base_pre_fire` keeps the table value, and `pre_fire` becomes `false` unless LF2023 also predates the fire). Note that `landcover` (2021), `lai` (2020), and `wui` (ca. 2020) are fixed single-year snapshots.
+LF2016 stops at the US border; unmapped cells are filled from LF2023 (`filled_from`, `filled_fraction` in `note`, `base_pre_fire` keeps the table value, and `pre_fire` becomes `false` unless LF2023 also predates the fire). Note that `landcover` (2021), `lai_tc` (2020), and `wui` (ca. 2020) are fixed single-year snapshots.
 
 <details>
 <summary><strong>FEDS-MTBS, FIRMS, WorldCover &amp; Global WUI reference details</strong></summary>
@@ -344,7 +365,8 @@ All Earth Engine layers use Google Earth Engine ([Gorelick et al. 2017](https://
 | `r2`, `u10`, `v10` | NOAA HRRR — Dowell et al. 2022, [doi:10.1175/WAF-D-21-0151.1](https://doi.org/10.1175/WAF-D-21-0151.1); Herbie, Blaylock 2026, [doi:10.5281/zenodo.18902673](https://doi.org/10.5281/zenodo.18902673) | HRRR v4, AWS NODD archive |
 | `building_height` | GlobalBuildingAtlas — Zhu et al. 2025, *ESSD*, [doi:10.5194/essd-17-6647-2025](https://doi.org/10.5194/essd-17-6647-2025) | GEE `projects/sat-io/open-datasets/GLOBAL_BUILDING_ATLAS` ([doi:10.14459/2025mp1782307](https://doi.org/10.14459/2025mp1782307)) |
 | `landcover` | ESA WorldCover — Zanaga et al. 2022, [doi:10.5281/zenodo.7254221](https://doi.org/10.5281/zenodo.7254221) | GEE `ESA/WorldCover/v200` (2021) |
-| `lai` | Sentinel-2 LAI — Mukherjee & Chakraborty 2026, [doi:10.21203/rs.3.rs-8970245/v1](https://doi.org/10.21203/rs.3.rs-8970245/v1) | GEE `projects/tc-global-urban/assets/LAI_Grid_30deg_*` (2020) |
+| `lai_prefire`, `lai_peak`, `lai_prefire_source` | HLS v2.0 — Claverie et al. 2018, [doi:10.1016/j.rse.2018.09.002](https://doi.org/10.1016/j.rse.2018.09.002); SL2P — Weiss & Baret 2016 (ESA S2ToolBox ATBD), via [LEAF-Toolbox](https://github.com/rfernand387/LEAF-Toolbox) | GEE `NASA/HLS/HLSL30/v002`, `NASA/HLS/HLSS30/v002`; LEAF-Toolbox `607a3c3` Landsat-8 network (bundled) |
+| `lai_tc` | Sentinel-2 LAI — Mukherjee & Chakraborty 2026, [doi:10.21203/rs.3.rs-8970245/v1](https://doi.org/10.21203/rs.3.rs-8970245/v1) | GEE `projects/tc-global-urban/assets/LAI_Grid_30deg_*` (2020) |
 | `sentinel2_rgb` | Sentinel-2 — Drusch et al. 2012, [doi:10.1016/j.rse.2011.11.026](https://doi.org/10.1016/j.rse.2011.11.026) | GEE `COPERNICUS/S2_SR_HARMONIZED` (pre-ignition only) |
 | `wui` | Global WUI — Schug et al. 2023, *Nature*, [doi:10.1038/s41586-023-06320-0](https://doi.org/10.1038/s41586-023-06320-0) | SILVIS Lab GlobalWUI (EQUI7, ca. 2020) |
 

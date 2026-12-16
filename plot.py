@@ -60,6 +60,18 @@ WUI_CLASSES = {
     8: ('Non-WUI: Other', '#c7c7c7'),                      # Light gray - other
 }
 
+# Provenance of each lai_prefire cell (lai_prefire_source).
+LAI_SOURCE_CLASSES = {
+    0: ('No observation', '#bdbdbd'),
+    1: ('30 d window', '#1a9850'),
+    2: ('60 d gap-fill', '#fee08b'),
+    3: ('90 d gap-fill', '#f46d43'),
+    4: ('Water (LAI 0)', '#2c7bb6'),
+}
+
+# The three LAI layers share one fixed scale so their panels are comparable.
+_LAI_SCALE = {'cmap': 'YlGn', 'vmin': 0.0, 'vmax': 6.0, 'over_color': 'magenta'}
+
 # Colormaps and rendering settings per layer. Shared by the overview grid and
 # the per-channel plots so both render every layer identically.
 PLOT_CONFIG = {
@@ -91,9 +103,10 @@ PLOT_CONFIG = {
                         'over_color': 'cyan'},
     'landcover': {'cmap': 'tab20', 'label': 'Land Cover Class'},
     'recent_burn': {'cmap': 'plasma', 'label': 'Most-Recent Burn Year (NIFC IFPH)'},
-    'lai': {'cmap': 'YlGn', 'label': 'LAI (m²/m²)',
-            # Same 98th-percentile clip + magenta over-range as CBD.
-            'vmax_percentile': 98, 'over_color': 'magenta'},
+    'lai_tc': {**_LAI_SCALE, 'label': 'LAI, 2020 TC snapshot (m²/m²)'},
+    'lai_prefire': {**_LAI_SCALE, 'label': 'Pre-fire LAI, HLS SL2P (m²/m²)'},
+    'lai_peak': {**_LAI_SCALE, 'label': 'Pre-fire 360 d peak LAI (m²/m²)'},
+    'lai_prefire_source': {'cmap': None, 'label': 'Pre-fire LAI source'},
     'sentinel2_rgb': {'cmap': None, 'label': 'Satellite (RGB)'},
     'terrain_rgb': {'cmap': None, 'label': 'Terrain (Colored Shaded-Relief)'},
     'wui': {'cmap': 'tab10', 'label': 'Wildland-Urban Interface'},
@@ -164,6 +177,26 @@ def plot_landcover(ax, data, title):
     cbar.ax.tick_params(labelsize=6)
 
 
+def plot_lai_source(ax, data, title):
+    """Plot ``lai_prefire_source`` with every present class, nodata and water included."""
+    present = [v for v in np.unique(data) if v in LAI_SOURCE_CLASSES]
+    if not present:
+        ax.set_title(title, fontsize=10)
+        ax.axis('off')
+        return
+    cmap = ListedColormap([LAI_SOURCE_CLASSES[v][1] for v in present])
+    bounds = present + [present[-1] + 1]
+    norm = BoundaryNorm(bounds, cmap.N)
+    masked = np.ma.masked_where(~np.isin(data, present), data)
+    im = ax.imshow(masked, cmap=cmap, norm=norm, interpolation='nearest')
+    ax.set_title(title, fontsize=10)
+    ax.axis('off')
+    cbar = plt.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
+    cbar.set_ticks([(bounds[i] + bounds[i + 1]) / 2 for i in range(len(present))])
+    cbar.set_ticklabels([LAI_SOURCE_CLASSES[v][0] for v in present])
+    cbar.ax.tick_params(labelsize=6)
+
+
 def plot_wui(ax, data, title):
     """Plot WUI (Wildland-Urban Interface) data with discrete legend.
     
@@ -226,6 +259,8 @@ def _render_layer(ax, name: str, plot_data: np.ndarray, title: str, config: dict
         plot_landcover(ax, plot_data, title)
     elif name == 'wui':
         plot_wui(ax, plot_data, title)
+    elif name == 'lai_prefire_source':
+        plot_lai_source(ax, plot_data, title)
     else:
         vmin = config.get('vmin')
         vmax = config.get('vmax')

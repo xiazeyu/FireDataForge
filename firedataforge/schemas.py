@@ -6,6 +6,7 @@ from datetime import datetime
 from typing import Any, Optional
 
 # 1.0/1.1 (0.1): initial / aoi_wkt; 2.0 (0.2): .npz; 3.0 (0.3): UTC, pre-fire fuels/S2, avg FRP, AK.
+# 0.3.1 adds the LAI group without changing the container format.
 SCHEMA_VERSION = "3.0"
 
 
@@ -48,6 +49,12 @@ class ProcessingTask:
         except ValueError:
             return self.t_start
         return min(ignition, self.t_start)
+
+    @property
+    def prefire_cutoff(self) -> datetime:
+        """00:00 UTC of the ignition day: exclusive upper bound for pre-fire imagery."""
+        ignition = self.ignition
+        return datetime(ignition.year, ignition.month, ignition.day)
 
 
 @dataclass

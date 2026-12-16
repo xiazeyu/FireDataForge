@@ -1,19 +1,27 @@
-"""Google Earth Engine layers: 3DEP, GBA, WorldCover, LAI, Sentinel-2 mosaic,
-and the derived terrain RGB."""
+"""Google Earth Engine layers: 3DEP, GBA, WorldCover, LAI (TC 2020 and HLS SL2P),
+Sentinel-2 mosaic, and the derived terrain RGB."""
 
 import logging
 import math
 import os
+import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
-from datetime import timedelta
-from typing import Literal, Optional
+from datetime import datetime, timedelta, timezone
+from typing import Any, Literal, Optional
 
 import ee
 import geemap
 import numpy as np
 from pyproj import Transformer
 
+from firedataforge.constants import (
+    LAI_PEAK_MIN_OBS, LAI_PEAK_N_WINDOWS, LAI_PEAK_WINDOW_DAYS,
+    LAI_SOURCE_LEGEND, LAI_WINDOWS_DAYS,
+)
+from firedataforge.errors import LayerUnavailable
 from firedataforge.schemas import DataLayer, ProcessingTask
+from firedataforge.sources import sl2p
 
 log = logging.getLogger(__name__)
 
@@ -595,15 +603,15 @@ def download_eca(task_info: ProcessingTask) -> DataLayer:
 
 
 def download_tc(task_info: ProcessingTask) -> DataLayer:
-    """Download Tree Canopy Leaf Area Index (LAI) data.
-    
+    """Download the 2020 Sentinel-2 LAI snapshot (``lai_tc``), kept for comparison.
+
     Args:
         task_info: Task configuration with bounds and resolution.
-    
+
     Returns:
-        DataLayer containing LAI values in m²/m².
+        DataLayer ``lai_tc`` with LAI values in m²/m².
     """
-    log.info(f"Downloading LAI data for event_id: {task_info.event_id}")
+    log.info(f"Downloading TC LAI (2020) for event_id: {task_info.event_id}")
 
     ASSET_ROOT = 'projects/tc-global-urban/assets/'
     FILENAMES = [
@@ -642,7 +650,7 @@ def download_tc(task_info: ProcessingTask) -> DataLayer:
 
     data = download_gee_task(
         task_info=task_info,
-        dataset_name="lai",
+        dataset_name="lai_tc",
         imagecollection=image_list,
         band="lai",
         resample='bilinear',
@@ -656,7 +664,387 @@ def download_tc(task_info: ProcessingTask) -> DataLayer:
         data=[data_array.astype(np.float32) / 10.0 for data_array in data.data],
         native_resolution=10,
         unit="m2/m2",
+        note={"snapshot": "2020-07-02"},
     )
+
+
+# --- Pre-fire LAI: HLS v2.0 + SL2P --------------------------------------------
+
+LAI_TILE_PX = 256           # computePixels tile edge; split in four on compute limits
+LAI_MIN_TILE_PX = 32
+LAI_TILE_WORKERS = 8
+LAI_TILE_ATTEMPTS = 4
+LAI_TILE_TOO_BIG = ("memory limit", "computation timed out", "too many pixels")
+_LAI_NODATA = -9999.0
+_HLS_PX = 30                # HLS native pixel size (m)
+_LAI_SOURCE = ("NASA HLS v2.0 (HLSL30 + HLSS30) via Google Earth Engine; "
+               "LEAF-Toolbox SL2P Landsat-8 network (NNT1)")
+
+
+def _utc_ms(dt: datetime) -> int:
+    """Epoch milliseconds of a naive-UTC datetime."""
+    return int(dt.replace(tzinfo=timezone.utc).timestamp() * 1000)
+
+
+def _utm_crs(task_info: ProcessingTask) -> str:
+    """WGS 84 UTM zone at the grid center: the 30 m working grid of the HLS composites."""
+    minx, miny, maxx, maxy = task_info.bounds
+    lon, lat = Transformer.from_crs(task_info.crs, "EPSG:4326", always_xy=True).transform(
+        (minx + maxx) / 2, (miny + maxy) / 2)
+    zone = int((lon + 180) // 6) % 60 + 1
+    return f"EPSG:{(32600 if lat >= 0 else 32700) + zone}"
+
+
+def _hls_scenes(roi, start: datetime, end: datetime) -> list[dict]:
+    """HLS L30 + S30 granules over ``roi`` acquired in ``[start, end)``, oldest first."""
+    rows = []
+    for coll in (sl2p.HLS_L30, sl2p.HLS_S30):
+        sensor = "L30" if coll == sl2p.HLS_L30 else "S30"
+        features = (ee.ImageCollection(coll).filterBounds(roi)
+                    .filterDate(_utc_ms(start), _utc_ms(end))
+                    .map(lambda img: ee.Feature(None, {
+                        "id": img.get("system:index"), "t": img.get("system:time_start"),
+                        "nbar_sza": img.get("NBAR_SOLAR_ZENITH"),
+                        "mean_sza": img.get("MEAN_SUN_ZENITH_ANGLE"),
+                        "product": img.get("LANDSAT_PRODUCT_ID" if sensor == "L30"
+                                           else "PRODUCT_URI")}))
+                    .getInfo()["features"])
+        for feature in features:
+            p = feature["properties"]
+            t = datetime.fromtimestamp(p["t"] / 1000, tz=timezone.utc).replace(tzinfo=None)
+            sza = p.get("nbar_sza")
+            fallback = sza is None
+            if fallback:
+                sza = p.get("mean_sza")
+            cos, clamped = sl2p.cos_sza(sza) if sza is not None else (None, False)
+            rows.append({
+                "coll": coll, "sensor": sensor, "id": p["id"], "t": t, "date": t.date().isoformat(),
+                # LC08 / LC09, S2A / S2B: one observation per platform and UTC date.
+                "platform": (p.get("product") or "")[:4 if sensor == "L30" else 3] or sensor,
+                "sza": sza, "sza_fallback": fallback, "cos_sza": cos, "cos_sza_clamped": clamped,
+            })
+    rows.sort(key=lambda r: (r["t"], r["id"]))
+    return rows
+
+
+def _hls_observations(scenes: list[dict]) -> list[tuple[str, Any]]:
+    """One image per (platform, UTC date), averaging same-pass granules of adjacent tiles.
+
+    Groups come from the client-side scene table, while every granule runs through
+    one shared server-side function (``ImageCollection.map``), so the request graph
+    stays small even for hundreds of granules.
+    """
+    groups: dict[tuple[str, str], list[dict]] = {}
+    for s in scenes:
+        groups.setdefault((s["date"], s["platform"]), []).append(s)
+    obs = []
+    for (day, _), members in sorted(groups.items()):
+        granules = ee.ImageCollection([
+            ee.Image(f"{m['coll']}/{m['id']}")
+            .select([*sl2p.HLS_BANDS[m["coll"]], "Fmask"], [*sl2p.REFL, "Fmask"])
+            .set("cos_sza", m["cos_sza"])
+            for m in members
+        ]).map(sl2p.prep_hls)
+        obs.append((day, granules.select(list(sl2p.OBS_VALUES)).mean()
+                    .addBands(granules.select(list(sl2p.OBS_FLAGS)).max()).toFloat()))
+    return obs
+
+
+def _empty_obs():
+    """Masked values and zero counts, so a window without scenes keeps its bands."""
+    values = ee.Image.constant([0.0] * len(sl2p.OBS_VALUES)).rename(list(sl2p.OBS_VALUES))
+    flags = ee.Image.constant([0.0] * len(sl2p.OBS_FLAGS)).rename(list(sl2p.OBS_FLAGS))
+    return values.updateMask(0).addBands(flags).toFloat()
+
+
+def _window(obs: list[tuple[str, Any]], start: datetime, end: datetime):
+    """Observations with UTC date in ``[start, end)`` (both at 00:00 UTC)."""
+    lo, hi = start.date().isoformat(), end.date().isoformat()
+    return ee.ImageCollection([img for day, img in obs if lo <= day < hi] + [_empty_obs()])
+
+
+def _prefire_image(obs, cutoff: datetime):
+    """Per-pixel median SL2P LAI per window, plus 0/1 water and clear-land counts (90 d)."""
+    bands = [_window(obs, cutoff - timedelta(days=n), cutoff).select("lai").median()
+             .rename(f"lai_{n}d") for n in LAI_WINDOWS_DAYS]
+    longest = _window(obs, cutoff - timedelta(days=max(LAI_WINDOWS_DAYS)), cutoff)
+    counts = longest.select(["water", "clear"]).sum().rename(["n_water", "n_clear"])
+    return ee.Image.cat(bands + [counts]).toFloat()
+
+
+def _peak_image(obs, cutoff: datetime):
+    """Largest SL2P LAI of the reflectance medians of consecutive pre-fire windows."""
+    windows = []
+    for k in range(LAI_PEAK_N_WINDOWS):
+        end = cutoff - timedelta(days=LAI_PEAK_WINDOW_DAYS * k)
+        col = _window(obs, end - timedelta(days=LAI_PEAK_WINDOW_DAYS), end)
+        enough = col.select("valid").sum().gte(LAI_PEAK_MIN_OBS)
+        median = col.select([*sl2p.REFL, "cosSZA"]).median().updateMask(enough)
+        lai = sl2p.lai_ee(sl2p.network_inputs_ee(median, median.select("cosSZA")))
+        windows.append(lai.updateMask(sl2p.domain_ok_ee(median)).rename("lai"))
+    peak = ee.ImageCollection(windows).max().rename("lai_peak")
+    n_windows = ee.Image.cat([w.mask().gt(0).unmask(0) for w in windows]) \
+        .reduce(ee.Reducer.sum()).rename("n_windows")
+    return peak.addBands(n_windows).toFloat()
+
+
+def _to_task_grid(image, task_info: ProcessingTask, working_crs: str):
+    """Mean of the valid 30 m pixels in each task-grid cell."""
+    minx, _, _, maxy = task_info.bounds
+    res = task_info.resolution
+    return (image.setDefaultProjection(crs=working_crs,
+                                       crsTransform=[_HLS_PX, 0, 0, 0, -_HLS_PX, 0])
+            .reduceResolution(reducer=ee.Reducer.mean(),
+                              maxPixels=max(64, math.ceil(res / _HLS_PX + 2) ** 2))
+            .reproject(crs=task_info.crs, crsTransform=[res, 0, minx, 0, -res, maxy]))
+
+
+def _download_tiles(image, task_info: ProcessingTask, tile: int = LAI_TILE_PX,
+                    workers: int = LAI_TILE_WORKERS) -> tuple[dict[str, np.ndarray], dict]:
+    """Fetch every band of ``image`` on the task grid in 2-D ``computePixels`` tiles.
+
+    A tile that hits an Earth Engine compute limit is split in four (down to
+    ``LAI_MIN_TILE_PX``); other errors are retried with backoff. Masked pixels
+    come back as NaN. Returns the bands by name and download statistics.
+    """
+    import threading
+
+    height, width = task_info.shape
+    minx, _, _, maxy = task_info.bounds
+    res = task_info.resolution
+    names = image.bandNames().getInfo()
+    expression = image.unmask(_LAI_NODATA).toFloat()
+    out = np.full((len(names), height, width), np.nan, dtype=np.float32)
+    stats = {"tile_px": tile, "tiles": 0, "splits": 0, "retries": 0,
+             "graph_bytes": len(ee.serializer.toJSON(expression))}
+    lock = threading.Lock()
+
+    def count(key: str) -> None:
+        with lock:
+            stats[key] += 1
+
+    def fetch(r0: int, c0: int, h: int, w: int) -> None:
+        request = {
+            "expression": expression, "fileFormat": "NUMPY_NDARRAY", "bandIds": names,
+            "grid": {"dimensions": {"width": w, "height": h},
+                     "affineTransform": {"scaleX": res, "shearX": 0, "translateX": minx + c0 * res,
+                                         "shearY": 0, "scaleY": -res, "translateY": maxy - r0 * res},
+                     "crsCode": task_info.crs},
+        }
+        for attempt in range(LAI_TILE_ATTEMPTS):
+            try:
+                block = ee.data.computePixels(request)
+            except Exception as exc:
+                too_big = any(k in str(exc).lower() for k in LAI_TILE_TOO_BIG)
+                if too_big and max(h, w) > LAI_MIN_TILE_PX:
+                    count("splits")
+                    h2, w2 = (h + 1) // 2, (w + 1) // 2
+                    for rr, cc, hh, ww in ((r0, c0, h2, w2), (r0, c0 + w2, h2, w - w2),
+                                           (r0 + h2, c0, h - h2, w2),
+                                           (r0 + h2, c0 + w2, h - h2, w - w2)):
+                        if hh > 0 and ww > 0:
+                            fetch(rr, cc, hh, ww)
+                    return
+                if attempt + 1 == LAI_TILE_ATTEMPTS:
+                    raise
+                count("retries")
+                log.info(f"Tile ({r0}, {c0}, {h}x{w}) failed ({exc}); retrying")
+                time.sleep(2 ** (attempt + 1))
+                continue
+            for i, name in enumerate(names):
+                arr = block[name]
+                if arr.shape != (h, w):
+                    raise ValueError(
+                        f"Tile ({r0}, {c0}) band {name} has shape {arr.shape}, expected {(h, w)}")
+                out[i, r0:r0 + h, c0:c0 + w] = arr
+            count("tiles")
+            return
+
+    t0 = time.monotonic()
+    jobs = [(r, c, min(tile, height - r), min(tile, width - c))
+            for r in range(0, height, tile) for c in range(0, width, tile)]
+    with ThreadPoolExecutor(max_workers=max(1, min(workers, len(jobs)))) as pool:
+        for future in [pool.submit(fetch, *job) for job in jobs]:
+            future.result()
+    stats["seconds"] = round(time.monotonic() - t0, 1)
+    out[out == _LAI_NODATA] = np.nan
+    return dict(zip(names, out)), stats
+
+
+def _source_stats(lai: np.ndarray, source: np.ndarray) -> dict:
+    """Window shares and zero semantics of ``lai_prefire``, all derived from ``source``."""
+    counts = np.bincount(source.ravel(), minlength=len(LAI_SOURCE_LEGEND))
+    land = source != 4
+    land_valid = int(np.isin(source, (1, 2, 3)).sum())
+    return {
+        # land = every cell but HLS water; *_all uses the full grid.
+        "missing_fraction_30d": float(np.mean(source[land] != 1)) if land.any() else 1.0,
+        "missing_fraction_30d_all": float(np.mean(source != 1)),
+        "source_fractions": {f"{k}_{v}": float(counts[k] / source.size)
+                             for k, v in LAI_SOURCE_LEGEND.items()},
+        "source_legend": {str(k): v for k, v in LAI_SOURCE_LEGEND.items()},
+        "land_coverage": float(land_valid / land.sum()) if land.any() else 0.0,
+        "valid_zero_fraction": float(np.mean((lai == 0) & (source != 0))),
+        "nodata_zero_fraction": float(counts[0] / source.size),
+        "n_land_valid": land_valid,
+    }
+
+
+def _compose_prefire(bands: dict[str, np.ndarray]) -> tuple[np.ndarray, np.ndarray, dict]:
+    """Cascade the window medians per task-grid cell and assign the source codes.
+
+    A cell takes its 30 d value, else 60 d, else 90 d (source 1/2/3). Cells where
+    clear Fmask water outnumbers clear land observations over the longest window
+    are water (source 4, LAI 0). Cells without any value are nodata (source 0, LAI 0).
+    """
+    windows = [bands[f"lai_{n}d"] for n in LAI_WINDOWS_DAYS]
+    has = [np.isfinite(w) for w in windows]
+    n_water = np.nan_to_num(bands["n_water"])
+    n_clear = np.nan_to_num(bands["n_clear"])
+    water = (n_water > n_clear) & (n_water > 0)
+    source = np.select(has, list(range(1, len(windows) + 1)), 0).astype(np.uint8)
+    lai = np.select(has, windows, 0.0)
+    source[water] = 4
+    lai[water] = 0.0
+    lai = np.clip(lai, *sl2p.LAI_RANGE).astype(np.float32)
+    return lai, source, _source_stats(lai, source)
+
+
+def _compose_peak(bands: dict[str, np.ndarray], water: np.ndarray) -> tuple[np.ndarray, dict]:
+    """``lai_peak`` with nodata and HLS water set to 0."""
+    peak = bands["lai_peak"]
+    missing = ~np.isfinite(peak)
+    lai = np.clip(np.where(missing | water, 0.0, peak), *sl2p.LAI_RANGE).astype(np.float32)
+    land = ~water
+    windows = bands["n_windows"][land]
+    return lai, {
+        "missing_fraction": float(np.mean(missing[land])) if land.any() else 1.0,
+        "nodata_zero_fraction": float(np.mean(missing & land)),
+        "water_fraction": float(np.mean(water)),
+        "mean_valid_windows": float(np.nanmean(windows)) if np.isfinite(windows).any() else 0.0,
+    }
+
+
+def _scene_counts(scenes: list[dict], start: datetime, end: datetime) -> dict:
+    sel = [s for s in scenes if start <= s["t"] < end]
+    return {"L30": sum(s["sensor"] == "L30" for s in sel),
+            "S30": sum(s["sensor"] == "S30" for s in sel),
+            "platform_days": len({(s["date"], s["platform"]) for s in sel}),
+            "start_utc": start.isoformat(), "end_utc_exclusive": end.isoformat(),
+            "last_scene_utc": sel[-1]["t"].isoformat() if sel else None}
+
+
+def download_lai(task_info: ProcessingTask) -> list[DataLayer]:
+    """Build the LAI group: ``lai_tc``, ``lai_prefire``, ``lai_peak``, ``lai_prefire_source``.
+
+    ``lai_prefire`` takes HLS v2.0 L30 + S30 granules from the 30 days before
+    ignition, runs SL2P on each clear observation (one per platform and UTC date),
+    takes the per-pixel median, then averages the valid 30 m pixels of each task-grid
+    cell. Cells without a 30 d value take the 60 d, then the 90 d median; HLS water
+    is a valid 0. ``lai_peak`` is the largest of six consecutive 60 d windows over
+    the year before ignition (reflectance median of at least two clear observations,
+    then one SL2P pass). Imagery ends at ignition-day 00:00 UTC (exclusive).
+
+    Raises:
+        LayerUnavailable: no HLS scene in the 90 d before ignition (HLS L30 starts
+            2013-04, S30 2015-11), or no valid land cell in ``lai_prefire``.
+    """
+    log.info(f"Building pre-fire HLS SL2P LAI for event_id: {task_info.event_id}")
+    _ensure_ee_initialized()
+    cutoff = task_info.prefire_cutoff
+    roi = ee.Geometry.Rectangle(task_info.bounds, task_info.crs, False)
+    peak_days = LAI_PEAK_WINDOW_DAYS * LAI_PEAK_N_WINDOWS
+    longest = max(LAI_WINDOWS_DAYS)
+
+    scenes = _hls_scenes(roi, cutoff - timedelta(days=max(peak_days, longest)), cutoff)
+    future = [s["id"] for s in scenes if s["t"] >= cutoff]
+    if future:  # filterDate is exclusive at the cutoff; never let a future scene through
+        raise RuntimeError(f"HLS granule(s) at or after the pre-fire cutoff {cutoff}: {future}")
+    no_angle = [s["id"] for s in scenes if s["cos_sza"] is None]
+    scenes = [s for s in scenes if s["cos_sza"] is not None]
+
+    if not any(s["t"] >= cutoff - timedelta(days=longest) for s in scenes):
+        raise LayerUnavailable(
+            f"No HLS v2.0 scene in the {longest} d before {cutoff.date()} for "
+            f"{task_info.event_id} (HLS L30 starts 2013-04, S30 2015-11)")
+
+    obs = _hls_observations(scenes)
+    working_crs = _utm_crs(task_info)
+    bands, prefire_dl = _download_tiles(
+        _to_task_grid(_prefire_image(obs, cutoff), task_info, working_crs), task_info)
+    lai, source, stats = _compose_prefire(bands)
+    if not stats.pop("n_land_valid"):
+        raise LayerUnavailable(
+            f"No valid HLS land observation in the {longest} d before {cutoff.date()} "
+            f"for {task_info.event_id}")
+    peak_bands, peak_dl = _download_tiles(
+        _to_task_grid(_peak_image(obs, cutoff), task_info, working_crs), task_info)
+    peak, peak_stats = _compose_peak(peak_bands, source == 4)
+    tc = download_tc(task_info)
+
+    prefire_scenes = [s for s in scenes if s["t"] >= cutoff - timedelta(days=longest)]
+    common = {
+        "algorithm": sl2p.ALGORITHM,
+        "weights_source": dict(sl2p.LEAF_SOURCE),
+        "domain_table": dict(sl2p.DOMAIN_SOURCE),
+        "collections": [sl2p.HLS_L30, sl2p.HLS_S30],
+        "angles": {"cosVZA": sl2p.COS_VZA, "cosRAA": sl2p.COS_RAA,
+                   "cosSZA": "cos(NBAR_SOLAR_ZENITH), else MEAN_SUN_ZENITH_ANGLE; clamped",
+                   "cos_sza_range": list(sl2p.COS_SZA_RANGE)},
+        "fmask_excluded": "cloud, adjacent cloud/shadow, cloud shadow, snow/ice, water",
+        "lai_type": "effective",
+        "pre_fire": True,
+        "cutoff_utc": cutoff.isoformat(),
+        "n_future_scenes": 0,
+        "last_scene_utc": scenes[-1]["t"].isoformat() if scenes else None,
+        "sza_fallback_scenes": sum(s["sza_fallback"] for s in scenes),
+        "scenes_without_sza": no_angle,
+        "working_grid": f"{working_crs} {_HLS_PX} m",
+        "aggregation": "mean of valid 30 m pixels per task-grid cell (reduceResolution)",
+    }
+    water_rule = (f"clear Fmask water outnumbers clear land observations in the "
+                  f"{longest} d window (cell mean of 30 m counts)")
+    windows = {f"{n}d": _scene_counts(scenes, cutoff - timedelta(days=n), cutoff)
+               for n in LAI_WINDOWS_DAYS}
+    prefire = DataLayer(
+        name="lai_prefire", data=[lai], timestamps=[task_info.t_start], source=_LAI_SOURCE,
+        native_resolution=_HLS_PX, unit="m2/m2",
+        note={**common, **stats,
+              "statistic": "per_pixel_median_sl2p",
+              "windows_days": list(LAI_WINDOWS_DAYS),
+              "cascade": "per task-grid cell: 30d, else 60d, else 90d",
+              "n_scenes": windows,
+              "cos_sza_clamped_scenes": sum(s["cos_sza_clamped"] for s in prefire_scenes),
+              "water_rule": water_rule,
+              "download": prefire_dl})
+    source_layer = DataLayer(
+        name="lai_prefire_source", data=[source], timestamps=[task_info.t_start],
+        source=_LAI_SOURCE, native_resolution=_HLS_PX, unit="class",
+        categories=dict(LAI_SOURCE_LEGEND),
+        note={"source_legend": stats["source_legend"],
+              "source_fractions": stats["source_fractions"],
+              "missing_fraction_30d": stats["missing_fraction_30d"],
+              "missing_fraction_30d_all": stats["missing_fraction_30d_all"],
+              "windows_days": list(LAI_WINDOWS_DAYS), "water_rule": water_rule,
+              "cutoff_utc": cutoff.isoformat(), "pre_fire": True})
+    peak_windows = []
+    for k in range(LAI_PEAK_N_WINDOWS):
+        end = cutoff - timedelta(days=LAI_PEAK_WINDOW_DAYS * k)
+        peak_windows.append(_scene_counts(scenes, end - timedelta(days=LAI_PEAK_WINDOW_DAYS), end))
+    peak_layer = DataLayer(
+        name="lai_peak", data=[peak], timestamps=[task_info.t_start], source=_LAI_SOURCE,
+        native_resolution=_HLS_PX, unit="m2/m2",
+        note={**common, **peak_stats,
+              "statistic": "max over windows of sl2p(per_pixel_median_reflectance)",
+              "window_days": LAI_PEAK_WINDOW_DAYS, "n_windows": LAI_PEAK_N_WINDOWS,
+              "min_obs_per_window": LAI_PEAK_MIN_OBS,
+              "n_scenes": peak_windows,
+              "cos_sza_clamped_scenes": sum(s["cos_sza_clamped"] for s in scenes),
+              "zero": "nodata and HLS water cells are 0",
+              "download": peak_dl})
+    log.info(f"[{task_info.event_id}] lai_prefire: missing_30d={stats['missing_fraction_30d']:.4%}, "
+             f"sources={stats['source_fractions']}, {prefire_dl['seconds'] + peak_dl['seconds']:.0f} s")
+    return [tc, prefire, peak_layer, source_layer]
 
 
 # Sentinel-2 scene-classification (SCL) classes dropped per pixel: cloud shadow,

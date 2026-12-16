@@ -14,7 +14,9 @@ from pyproj import CRS
 from tqdm import tqdm
 
 from firedataforge.config import _firms_map_key, gee_ready
-from firedataforge.constants import DEFAULT_FIRE_WINDOW_DAYS, FIRELIST_CACHE_NAME
+from firedataforge.constants import (
+    DEFAULT_FIRE_WINDOW_DAYS, FIRELIST_CACHE_NAME, LAI_LAYERS, RETIRED_FILES,
+)
 from firedataforge.errors import LayerUnavailable
 from firedataforge.events import OutsideHrrrCoverage, get_fire_info, get_task_info
 from firedataforge.io import (
@@ -27,8 +29,8 @@ from firedataforge.sources.feds import (
 )
 from firedataforge.sources.frp import process_fireline_frp_points, process_frp
 from firedataforge.sources.gee import (
-    download_building_height, download_eca, download_sentinel2_rgb,
-    download_tc, download_terrain_rgb, download_usgs,
+    download_building_height, download_eca, download_lai, download_sentinel2_rgb,
+    download_terrain_rgb, download_usgs,
 )
 from firedataforge.sources.landfire import download_landfire
 from firedataforge.sources.nifc import download_nifc_perimeters
@@ -47,13 +49,15 @@ FEDS_ONLY_LAYERS = {"fireline"}  # burn_perimeter / fireline_max_frp handled sep
 
 LAYER_MAX_ATTEMPTS = 3
 
-# Map multi-layer outputs (landfire, hrrr) back to their builder key for --only.
+# Map multi-layer outputs (landfire, hrrr, lai) back to their builder key for --only.
+# A group is ok only when all of its members were produced.
 LAYER_ALIASES = {
     "canopy_bulk_density": "landfire",
     "canopy_cover": "landfire",
     "r2": "hrrr",
     "u10": "hrrr",
     "v10": "hrrr",
+    **{name: "lai" for name in LAI_LAYERS},
 }
 
 
@@ -140,6 +144,7 @@ def _descriptor_clashes(prev: dict[str, Any], current: dict[str, Any]) -> dict[s
 def _managed_layers(event_dir: str, prev_layers: dict) -> dict[str, str]:
     """Map existing managed paths to builder keys."""
     owners = {name + DATA_EXT: LAYER_ALIASES.get(name, name) for name in AVAILABLE_LAYERS}
+    owners.update(RETIRED_FILES)
     builders = set(owners.values())
     for key, entry in prev_layers.items():
         # Older partial runs also inventoried arbitrary user files under
@@ -178,11 +183,37 @@ def _drop_missing_files(event_dir: str, key: str, entry: dict, stale: set[str]) 
     if not files and names and not missing:
         missing = names
     if missing:
-        entry.update(status="failed", files=[], reason="missing on disk: " + ", ".join(missing))
+        retired = [n for n, owner in RETIRED_FILES.items()
+                   if owner == key and os.path.isfile(os.path.join(event_dir, n))]
+        reason = ("missing on disk: " + ", ".join(missing) if files or not retired else
+                  f"older layout ({', '.join(retired)}); rerun with --only {key}")
+        entry.update(status="failed", files=[], reason=reason)
         entry.pop("n_frames", None)
         if files:
             entry.setdefault("stale_files", []).extend(files)
             stale.update(files)
+
+
+def _remove_retired(event_dir: str, summary: dict, rebuilt: set[str]) -> None:
+    """Delete retired files once the group that supersedes them was rebuilt in full."""
+    for key, entry in summary["layers"].items():
+        retired = [n for n in entry.get("stale_files", []) if RETIRED_FILES.get(n) == key]
+        if not retired or key not in rebuilt or entry["status"] != "ok":
+            continue
+        removed = []
+        for name in retired:
+            try:
+                _remove_event_file(event_dir, os.path.join(event_dir, name))
+            except OSError as exc:
+                log.warning(f"Keeping retired {name} as stale: {exc}")
+                continue
+            removed.append(name)
+        entry["stale_files"] = [n for n in entry["stale_files"] if n not in removed]
+        if not entry["stale_files"]:
+            del entry["stale_files"]
+        if removed:
+            summary["notes"].append(
+                f"removed {', '.join(removed)}: superseded by the {key} group")
 
 
 def _probe_gee() -> Optional[str]:
@@ -456,7 +487,7 @@ def _build_event(event_id: str, args: ProcessingArgs, show_progress: bool,
         "landfire": lambda: download_landfire(task_info),
         "building_height": lambda: download_building_height(task_info),
         "landcover": lambda: download_eca(task_info),
-        "lai": lambda: download_tc(task_info),
+        "lai": lambda: download_lai(task_info),
         "sentinel2_rgb": lambda: download_sentinel2_rgb(task_info),
         "terrain_rgb": lambda: download_terrain_rgb(task_info),
         "wui": lambda: download_globalwui(task_info, cache_dir=args.cache_dir),
@@ -618,6 +649,7 @@ def _build_event(event_id: str, args: ProcessingArgs, show_progress: bool,
         for entry in summary["layers"].values():
             if "files" in entry:
                 entry["files"] = [n for n in entry["files"] if n not in stale]
+        _remove_retired(event_dir, summary, requested)
     else:
         ok_files = {
             f for v in summary["layers"].values() if v.get("status") == "ok"
@@ -756,5 +788,5 @@ def process_batch(
 AVAILABLE_LAYERS = [
     "burn_perimeter", "fireline", "fireline_max_frp", "frp_daytime", "frp_nighttime",
     "elevation", "terrain_rgb", "canopy_bulk_density", "canopy_cover", "recent_burn",
-    "building_height", "landcover", "lai", "sentinel2_rgb", "wui", "r2", "u10", "v10",
+    "building_height", "landcover", *LAI_LAYERS, "sentinel2_rgb", "wui", "r2", "u10", "v10",
 ]

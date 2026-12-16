@@ -17,7 +17,7 @@ from typing import Any, Optional
 
 import numpy as np
 
-from firedataforge.constants import _apply_default_mode
+from firedataforge.constants import RETIRED_FILES, _apply_default_mode
 from firedataforge.schemas import DataLayer, GeoReference, ProcessingTask
 
 log = logging.getLogger(__name__)
@@ -225,11 +225,12 @@ def _load_summary(event_dir: str) -> Optional[dict]:
 
 
 def read_summary(event_dir: str) -> Optional[dict]:
-    """Validate the summary and exclude stale files from every active list."""
+    """Validate the summary and exclude stale and retired files from every active list."""
     summary = _load_summary(event_dir)
     if summary is not None:
         entries = summary["layers"].values()
         stale = {n for entry in entries for n in entry.get("stale_files", [])}
+        stale.update(RETIRED_FILES)
         for entry in entries:
             if "files" in entry:
                 entry["files"] = [n for n in entry["files"]

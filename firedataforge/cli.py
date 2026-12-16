@@ -69,9 +69,10 @@ def main() -> None:
                              "caches under its own fixed subfolder of this root")
     parser.add_argument("--verbose", "-v", action="store_true",
                         help="Verbose (DEBUG) logging")
+    groups = sorted(set(LAYER_ALIASES.values()))
     parser.add_argument("--only", type=str, default=None,
                         help="Comma-separated subset of layers to process. Available: "
-                             + ", ".join(AVAILABLE_LAYERS))
+                             + ", ".join(AVAILABLE_LAYERS) + "; groups: " + ", ".join(groups))
 
     args = parser.parse_args()
 
@@ -129,21 +130,21 @@ def main() -> None:
         [f.strip() for f in args.only.split(",") if f.strip()]
         if args.only is not None else None
     )
-    # Validate --only against the known layer names (+ the landfire/hrrr aliases)
+    # Validate --only against the known layer names (+ the landfire/hrrr/lai groups)
     # so a typo fails loudly instead of silently producing an empty output dir.
     if only_features is not None:
-        valid_only = set(AVAILABLE_LAYERS) | set(LAYER_ALIASES.values())
+        valid_only = set(AVAILABLE_LAYERS) | set(groups)
         unknown = [f for f in only_features if f not in valid_only]
         if unknown:
             only_features = [f for f in only_features if f in valid_only]
             log.warning(
                 "Ignoring unknown --only layer(s): %s. Valid names: %s",
-                ", ".join(unknown), ", ".join(AVAILABLE_LAYERS + ["landfire", "hrrr"]),
+                ", ".join(unknown), ", ".join(AVAILABLE_LAYERS + groups),
             )
         if not only_features:
             parser.error(
                 "--only contained no recognized layer names. Valid names: "
-                + ", ".join(AVAILABLE_LAYERS + ["landfire", "hrrr"]))
+                + ", ".join(AVAILABLE_LAYERS + groups))
 
     processing_args = ProcessingArgs(
         resolution=args.resolution,

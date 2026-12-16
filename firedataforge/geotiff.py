@@ -4,6 +4,7 @@ Each frame becomes one band (timestamp in band description). GeoTIFF carries pix
 CRS, and transform; ``.npz`` remains canonical for full ``DataLayer`` metadata.
 """
 
+import json
 import logging
 import os
 from typing import Any, Optional
@@ -97,6 +98,7 @@ def export_layer(
         "tiled": True, "blockxsize": 256, "blockysize": 256,
         "compress": "deflate", "predictor": 3 if dtype.startswith("f") else 2,
     }
+    # Integer layers get no nodata value: their 0 is a class (e.g. lai_prefire_source).
     if dtype.startswith("float"):
         profile["nodata"] = float("nan")
 
@@ -114,6 +116,8 @@ def export_layer(
             value = getattr(layer, field, None)
             if value is not None:
                 tags[field] = str(value)
+        if layer.categories:
+            tags["categories"] = json.dumps({str(k): v for k, v in layer.categories.items()})
         dst.update_tags(**tags)
 
     log.info(f"Saved {layer.name} GeoTIFF to {path}")

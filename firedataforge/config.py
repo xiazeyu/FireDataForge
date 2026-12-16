@@ -14,7 +14,7 @@ from typing import Optional
 
 from firedataforge.constants import (
     DEFAULT_FIRELIST_CACHE, FEDS_CACHE_DIR, FEDS_DIR,
-    FEDS_MTBS_FIRELIST_NAME, FEDS_MTBS_ZENODO_URL, FEDS_MTBS_ZIP_NAME,
+    FEDS_MTBS_FIRELIST_NAME, FEDS_MTBS_ZENODO_URL, FEDS_MTBS_ZIP_NAME, LAI_LAYERS,
     _default_env_path, _load_env_early, _parse_env_file,
 )
 
@@ -27,7 +27,7 @@ ENV_PATH = _default_env_path(for_write=True)
 # tell the user exactly what skipping a step would cost. Keep in sync with the
 # layer registry in ``process_single_fire`` and the README feature table.
 GEE_FEATURES = [
-    "elevation", "terrain_rgb", "building_height", "landcover", "lai",
+    "elevation", "terrain_rgb", "building_height", "landcover", *LAI_LAYERS,
     "sentinel2_rgb",
 ]
 FIRMS_FEATURES = ["frp_daytime", "frp_nighttime"]

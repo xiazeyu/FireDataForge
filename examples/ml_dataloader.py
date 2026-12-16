@@ -28,9 +28,10 @@ except ImportError:
 
 # Static, single-frame task-grid layers with a fixed channel order across events.
 # (Coarser ~500 m HRRR weather layers sit on a different grid and should be
-# loaded separately or resampled explicitly.)
+# loaded separately or resampled explicitly.) For LAI comparisons pass e.g.
+# channels=[..., "lai_tc"] or "lai_peak"; "lai_prefire_source" is a QC channel.
 CHANNELS = ["elevation", "canopy_bulk_density", "canopy_cover", "building_height",
-            "landcover", "lai"]
+            "landcover", "lai_prefire"]
 
 
 def _load_layer(path):
